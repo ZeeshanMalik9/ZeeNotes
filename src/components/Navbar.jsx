@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { FaReact, FaMoon, FaSun, FaChevronDown, FaBook, FaCode } from 'react-icons/fa';
+import { SiApachekafka } from 'react-icons/si';
 
 const Navbar = ({ isDark, toggleTheme }) => {
     const [isTechOpen, setIsTechOpen] = useState(false);
@@ -77,6 +78,15 @@ const Navbar = ({ isDark, toggleTheme }) => {
                                                 <div>
                                                     <div className="font-semibold text-gray-900 dark:text-white">DSA Masterclass</div>
                                                     <div className="text-xs text-gray-500 dark:text-gray-400">Algorithms & Data Structures</div>
+                                                </div>
+                                            </Link>
+                                            <Link to="/topic/kafka-overview" className="flex items-center space-x-3 p-2 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors group">
+                                                <div className="p-2 bg-emerald-500/10 rounded-lg group-hover:bg-emerald-500/20 transition-colors">
+                                                    <SiApachekafka className="text-emerald-600 dark:text-emerald-400 text-xl" />
+                                                </div>
+                                                <div>
+                                                    <div className="font-semibold text-gray-900 dark:text-white">Apache Kafka</div>
+                                                    <div className="text-xs text-gray-500 dark:text-gray-400">Notes, EventFlow project & GPT links</div>
                                                 </div>
                                             </Link>
                                         </div>
@@ -171,6 +181,14 @@ const Navbar = ({ isDark, toggleTheme }) => {
                                 >
                                     <FaBook className="text-orange-500" />
                                     <span>Java Masterclass</span>
+                                </Link>
+                                <Link
+                                    to="/topic/kafka-overview"
+                                    onClick={() => setIsMobileMenuOpen(false)}
+                                    className="flex items-center space-x-3 px-3 py-2 rounded-md text-base font-medium text-gray-700 dark:text-gray-300 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-gray-50 dark:hover:bg-gray-800"
+                                >
+                                    <SiApachekafka className="text-emerald-500" />
+                                    <span>Apache Kafka</span>
                                 </Link>
                             </div>
 

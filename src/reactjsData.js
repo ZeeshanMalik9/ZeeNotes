@@ -2558,6 +2558,7 @@ const React = (function() {
 
 import { javaCourse } from './javaData';
 import { dsaCourse } from './dsaData';
+import { kafkaCourse } from './kafkaData';
 
 export const courses = [
   {
@@ -2659,5 +2660,6 @@ Think of **Declarative** as Uber: You just set the destination ("I want to go to
     ]
   },
   dsaCourse,
-  javaCourse
+  javaCourse,
+  kafkaCourse
 ];

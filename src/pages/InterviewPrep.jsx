@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { FaChevronDown, FaLightbulb, FaReact, FaArrowLeft } from 'react-icons/fa';
+import { FaChevronDown, FaLightbulb, FaReact, FaArrowLeft, FaJava, FaCode, FaExternalLinkAlt } from 'react-icons/fa';
+import { SiApachekafka } from 'react-icons/si';
 import { courses } from '../reactjsData';
+
+const CourseIcon = ({ icon }) => {
+    if (icon === 'FaJava') return <FaJava className="text-2xl text-orange-600 dark:text-orange-400" />;
+    if (icon === 'FaCode') return <FaCode className="text-2xl text-green-600 dark:text-green-400" />;
+    if (icon === 'SiApachekafka') return <SiApachekafka className="text-2xl text-emerald-600 dark:text-emerald-400" />;
+    return <FaReact className="text-2xl text-blue-600 dark:text-blue-400" />;
+};
 
 const TopicCard = ({ course, onClick }) => {
     return (
@@ -12,10 +20,12 @@ const TopicCard = ({ course, onClick }) => {
             className="bg-white dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 p-6 rounded-2xl cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors group shadow-sm dark:shadow-none"
         >
             <div className="w-12 h-12 rounded-xl bg-blue-500/10 dark:bg-blue-500/20 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                <FaReact className="text-2xl text-blue-600 dark:text-blue-400" />
+                <CourseIcon icon={course.icon} />
             </div>
             <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2">{course.title}</h3>
-            <p className="text-sm text-gray-600 dark:text-gray-400">{course.topics.length} Topics</p>
+            <p className="text-sm text-gray-600 dark:text-gray-400">
+                {course.externalInterviewUrl ? 'ChatGPT Interview Guide' : `${course.topics.length} Topics`}
+            </p>
         </motion.div>
     );
 };
@@ -104,10 +114,32 @@ const InterviewPrep = () => {
                     <h1 className="text-3xl md:text-4xl font-bold mb-4 text-gray-900 dark:text-white">
                         {selectedCourse.title} Questions
                     </h1>
-                    <p className="text-gray-400">
-                        {questions.length} questions available
-                    </p>
+                    {!selectedCourse.externalInterviewUrl && (
+                        <p className="text-gray-400">
+                            {questions.length} questions available
+                        </p>
+                    )}
                 </motion.div>
+
+                {selectedCourse.externalInterviewUrl && (
+                    <div className="mb-8 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 dark:from-emerald-900/20 dark:to-teal-900/20 border border-emerald-200 dark:border-emerald-700/50 p-8 text-center shadow-lg">
+                        <h2 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
+                            {selectedCourse.title} Interview Questions & Answers
+                        </h2>
+                        <p className="text-gray-600 dark:text-gray-300 mb-6">
+                            Open the full ChatGPT interview prep session to practice questions and answers.
+                        </p>
+                        <a
+                            href={selectedCourse.externalInterviewUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-2.5 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600 text-white font-semibold shadow-md hover:shadow-lg transition-all"
+                        >
+                            <span>Open Interview Q&amp;A in ChatGPT</span>
+                            <FaExternalLinkAlt className="text-xs" />
+                        </a>
+                    </div>
+                )}
 
                 <div className="space-y-4">
                     {questions.map((q, i) => (

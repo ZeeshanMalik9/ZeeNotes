@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { motion, useMotionValue, useTransform, useSpring } from 'framer-motion';
 import { FaReact, FaJava, FaArrowRight, FaCode } from 'react-icons/fa';
+import { SiApachekafka } from 'react-icons/si';
 import { courses } from '../reactjsData';
 
 const TiltCard = ({ course }) => {
@@ -56,6 +57,8 @@ const TiltCard = ({ course }) => {
                             <FaJava className="text-4xl text-orange-400" />
                         ) : course.icon === 'FaCode' ? (
                             <FaCode className="text-4xl text-green-400" />
+                        ) : course.icon === 'SiApachekafka' ? (
+                            <SiApachekafka className="text-4xl text-emerald-400" />
                         ) : (
                             <FaReact className="text-4xl text-blue-400" />
                         )}
@@ -100,7 +103,7 @@ const Home = () => {
                 </p>
             </motion.div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8 justify-items-center max-w-7xl mx-auto">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-8 justify-items-center max-w-7xl mx-auto">
                 {courses.map((course) => (
                     <Link
                         to={course.id === 'dsa-mastery' ? `/dsa/${course.topics[0].id}` : `/topic/${course.topics[0].id}`}

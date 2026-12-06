@@ -9,6 +9,7 @@ import useCourseProgress from '../hooks/useCourseProgress';
 import TheoryBlock from '../components/blocks/TheoryBlock';
 import ExampleBlock from '../components/blocks/ExampleBlock';
 import TableBlock from '../components/blocks/TableBlock';
+import LinkBlock from '../components/blocks/LinkBlock';
 
 // New High-End UI Components
 import CodeEditor from '../components/ui/CodeEditor';
@@ -79,25 +80,34 @@ const TopicPage = () => {
                     </button>
                 </div>
                 <ul className="space-y-1">
-                    {course.topics.map((t) => {
+                    {course.topics.map((t, idx) => {
                         const isCompleted = isTopicComplete(t.id);
                         const isActive = t.id === topicId;
+                        const prevSection = idx > 0 ? course.topics[idx - 1].section : null;
+                        const showSectionHeader = t.section && t.section !== prevSection;
 
                         return (
-                            <li key={t.id}>
-                                <Link
-                                    to={`/topic/${t.id}`}
-                                    className={`flex items-center justify-between px-4 py-2 rounded-lg text-sm transition-all duration-200 ${isActive
-                                        ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 font-semibold translate-x-1'
-                                        : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-900 dark:hover:text-white'
-                                        }`}
-                                >
-                                    <span>{t.title}</span>
-                                    {isCompleted && (
-                                        <FaCheckCircle className="text-green-500 text-xs ml-2" />
-                                    )}
-                                </Link>
-                            </li>
+                            <React.Fragment key={t.id}>
+                                {showSectionHeader && (
+                                    <li className="pt-4 pb-1 px-4 text-[11px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider">
+                                        {t.section}
+                                    </li>
+                                )}
+                                <li>
+                                    <Link
+                                        to={`/topic/${t.id}`}
+                                        className={`flex items-center justify-between px-4 py-2 rounded-lg text-sm transition-all duration-200 ${isActive
+                                            ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 font-semibold translate-x-1'
+                                            : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-900 dark:hover:text-white'
+                                            }`}
+                                    >
+                                        <span>{t.title}</span>
+                                        {isCompleted && (
+                                            <FaCheckCircle className="text-green-500 text-xs ml-2 shrink-0" />
+                                        )}
+                                    </Link>
+                                </li>
+                            </React.Fragment>
                         );
                     })}
                 </ul>
@@ -156,7 +166,7 @@ const TopicPage = () => {
                         >
                             <div className="flex flex-wrap items-center justify-center lg:justify-start gap-4 mb-4">
                                 <span className="text-blue-600 dark:text-blue-400 font-mono text-sm tracking-wide uppercase">
-                                    React Mastery
+                                    {course.title}
                                 </span>
                                 <button
                                     onClick={() => markTopicComplete(topicId)}
@@ -199,6 +209,8 @@ const TopicPage = () => {
                                         return <ExampleBlock {...block} />;
                                     case 'table':
                                         return <TableBlock {...block} />;
+                                    case 'link':
+                                        return <LinkBlock {...block} />;
                                     default:
                                         return null;
                                 }

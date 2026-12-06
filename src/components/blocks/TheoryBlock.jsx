@@ -2,11 +2,12 @@ import React from 'react';
 import { motion } from 'framer-motion';
 
 const TheoryBlock = ({ title, content }) => {
-    // Simple parser for **bold** and *italic*
+    // Simple parser for **bold**, *italic*, and `inline code`
     const parseContent = (text) => {
         let parsed = text
             .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*(.*?)\*/g, '<em>$1</em>');
+            .replace(/\*(.*?)\*/g, '<em>$1</em>')
+            .replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 font-mono text-xs md:text-sm">$1</code>');
         return { __html: parsed };
     };
 
