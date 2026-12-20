@@ -1,0 +1,1255 @@
+{
+  "id": "kafka-part-8",
+  "title": "Kafka with Spring Boot — Part 8",
+  "part": 8,
+  "category": "Kafka with Spring Boot",
+  "subtitle": "Performance, Monitoring, Troubleshooting and Production Deployment",
+  "description": "Learn how to optimize Kafka producers and consumers, monitor consumer lag, configure Kafka clusters, implement security, troubleshoot production issues, and prepare Spring Boot Kafka applications for production.",
+  "sections": [
+    {
+      "id": "introduction",
+      "title": "Introduction",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "So far, we've learned how to build Kafka producers and consumers, handle failures, implement the Outbox Pattern, and manage event schemas."
+        },
+        {
+          "type": "paragraph",
+          "content": "Now comes a different kind of engineering problem:"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Production engineering",
+          "content": "Your Kafka application works perfectly on your laptop. Will it still work when thousands of events arrive every second?"
+        },
+        {
+          "type": "paragraph",
+          "content": "That's what production engineering is about. We'll use our existing e-commerce system as the example."
+        },
+        {
+          "type": "diagram",
+          "content": "Order Service\n     |\n     v\norders.created\n     |\n     +----------> Inventory Service\n     |\n     +----------> Notification Service\n     |\n     +----------> Analytics Service"
+        },
+        {
+          "type": "paragraph",
+          "content": "Imagine your application receives 50,000 orders in a short period. Your consumer is processing only 1,000 events per second. Messages start accumulating. This is a performance and scalability problem. Let's understand how to identify and solve it."
+        }
+      ]
+    },
+    {
+      "id": "performance-bottlenecks",
+      "title": "1. Kafka performance: understand the bottleneck",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "First, remember that Kafka performance depends on several components:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Producer throughput.",
+            "Broker disk and network capacity.",
+            "Number of partitions.",
+            "Consumer processing speed.",
+            "Database performance.",
+            "Network latency.",
+            "Serialization and deserialization overhead."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "A common mistake is to increase Kafka partitions whenever the application becomes slow. That isn't always the solution. You first need to identify where the bottleneck exists."
+        },
+        {
+          "type": "heading",
+          "content": "Example: Order processing pipeline"
+        },
+        {
+          "type": "diagram",
+          "content": "Producer\n5,000 events per second\n        |\n        v\nKafka\nStores and distributes events\n        |\n        v\nConsumer\n1,000 events processed per second\n\nBacklog increasing by approximately 4,000 events/second"
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka is accepting messages faster than the consumer can process them."
+        },
+        {
+          "type": "paragraph",
+          "content": "The solution might involve consumer optimization, more partitions, additional consumers, or improving the database. We need to diagnose before changing configuration."
+        }
+      ]
+    },
+    {
+      "id": "partitions-scalability",
+      "title": "2. Partitions and scalability",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's say your topic has four partitions:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "Topic: orders.created\n\nPartition 0\nPartition 1\nPartition 2\nPartition 3"
+        },
+        {
+          "type": "paragraph",
+          "content": "You start one consumer in a consumer group. It can receive records from all four partitions. Now you start four consumers in the same group. Kafka can assign one partition to each consumer."
+        },
+        {
+          "type": "heading",
+          "content": "Four partitions, four consumers"
+        },
+        {
+          "type": "diagram",
+          "content": "Partition 0 -> Consumer 1\nPartition 1 -> Consumer 2\nPartition 2 -> Consumer 3\nPartition 3 -> Consumer 4"
+        },
+        {
+          "type": "paragraph",
+          "content": "Now what if you start eight consumers? Only four can actively consume from this four-partition topic within that group. The remaining consumers will have no partition assigned."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Important rule",
+          "content": "Within a consumer group, one partition is assigned to at most one active consumer at a time."
+        },
+        {
+          "type": "heading",
+          "content": "How many partitions should you create?",
+          "level": 3
+        },
+        {
+          "type": "paragraph",
+          "content": "There is no universal correct number. Consider:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Expected throughput.",
+            "Number of consumers you want to run.",
+            "Ordering requirements.",
+            "Broker capacity.",
+            "Future scaling requirements.",
+            "Replication overhead."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "For a learning environment, three or four partitions are reasonable. For production, benchmark your workload instead of choosing a number by guesswork."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Ordering consideration",
+          "content": "Increasing partitions later can change key-to-partition mapping for future records. This matters if you rely on long-term ordering for a particular key."
+        }
+      ]
+    },
+    {
+      "id": "producer-performance",
+      "title": "3. Producer performance optimization",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Kafka producers have several configuration properties that affect throughput and latency. Let's understand the most important ones."
+        },
+        {
+          "type": "heading",
+          "content": "A. Batch size"
+        },
+        {
+          "type": "paragraph",
+          "content": "Instead of sending every message independently, Kafka can batch messages together."
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.batch-size=32768"
+        },
+        {
+          "type": "paragraph",
+          "content": "This is 32 KB. A larger batch can improve throughput by reducing network overhead, but it can also increase latency and memory usage."
+        },
+        {
+          "type": "heading",
+          "content": "B. Linger time"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.properties.linger.ms=5"
+        },
+        {
+          "type": "paragraph",
+          "content": "This tells the producer to wait briefly for more records so it can build a batch."
+        },
+        {
+          "type": "diagram",
+          "content": "Without batching:\nMessage 1 -> Network\nMessage 2 -> Network\nMessage 3 -> Network\n\nWith batching:\nMessage 1 \\\nMessage 2  ---> One batch ---> Network\nMessage 3 /"
+        },
+        {
+          "type": "paragraph",
+          "content": "The exact batching behavior depends on partition traffic and producer configuration."
+        },
+        {
+          "type": "heading",
+          "content": "C. Compression"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.compression-type=snappy"
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka supports compression options such as:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "none",
+            "gzip",
+            "snappy",
+            "lz4",
+            "zstd"
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Compression can reduce network and disk usage at the cost of CPU. The best choice depends on your message size, traffic pattern, and available CPU."
+        },
+        {
+          "type": "heading",
+          "content": "D. Buffer memory"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.buffer-memory=33554432"
+        },
+        {
+          "type": "paragraph",
+          "content": "This is 32 MB. It is the approximate total memory the producer can use to buffer records waiting to be sent."
+        },
+        {
+          "type": "paragraph",
+          "content": "If producers generate records faster than brokers can accept them, the buffer can fill and send calls can block up to the configured limit or fail."
+        },
+        {
+          "type": "heading",
+          "content": "Example producer configuration"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.producer.acks=all\n\nspring.kafka.producer.properties.enable.idempotence=true\n\nspring.kafka.producer.batch-size=32768\n\nspring.kafka.producer.properties.linger.ms=5\n\nspring.kafka.producer.compression-type=snappy\n\nspring.kafka.producer.buffer-memory=33554432"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Performance tuning",
+          "content": "These are starting points for experimentation, not universal production defaults. Measure throughput and p95/p99 latency before tuning."
+        }
+      ]
+    },
+    {
+      "id": "consumer-performance",
+      "title": "4. Consumer performance optimization",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Now let's improve the Inventory Service. One useful property is consumer concurrency."
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.listener.concurrency=3"
+        },
+        {
+          "type": "paragraph",
+          "content": "This configures three listener consumer threads for a listener container factory using that property."
+        },
+        {
+          "type": "heading",
+          "content": "Example consumer"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryConsumer.java",
+          "content": "@KafkaListener(\n    topics = \"orders.created\",\n    groupId = \"inventory-group\",\n    concurrency = \"3\"\n)\npublic void consume(OrderCreatedEvent event) {\n\n    inventoryService.reserveStock(event);\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "If the topic has three partitions, the three consumers can process those partitions in parallel. If it has only one partition, the extra consumers cannot create additional partition-level parallelism."
+        },
+        {
+          "type": "heading",
+          "content": "Don't confuse concurrency with database capacity"
+        },
+        {
+          "type": "paragraph",
+          "content": "Imagine you run ten Kafka consumer threads but your MySQL connection pool supports only five active connections. You may create more contention instead of improving throughput."
+        },
+        {
+          "type": "paragraph",
+          "content": "Consumer concurrency should be designed alongside:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Database connection pool size.",
+            "Database query performance.",
+            "CPU availability.",
+            "External API limits.",
+            "Partition count.",
+            "Processing time."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "A useful Spring Boot property"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.consumer.max-poll-records=100"
+        },
+        {
+          "type": "paragraph",
+          "content": "This controls the maximum number of records returned in one poll. Increasing it can improve throughput, but a large batch takes longer to process."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Avoid blind tuning",
+          "content": "If processing takes too long between polls, you can trigger consumer group membership problems or rebalancing, depending on the poll interval and processing behavior. Don't increase max.poll.records blindly."
+        }
+      ]
+    },
+    {
+      "id": "consumer-lag",
+      "title": "5. Consumer lag — one of the most important Kafka metrics",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "This is an important production concept and a common interview question."
+        },
+        {
+          "type": "paragraph",
+          "content": "Consumer lag tells you how far behind a consumer group is compared with the latest available records."
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "Topic: orders.created\nPartition: 0\n\nLatest offset:          10,000\nConsumer committed:      8,000\n\nConsumer lag:            2,000"
+        },
+        {
+          "type": "paragraph",
+          "content": "The consumer group is 2,000 records behind."
+        },
+        {
+          "type": "heading",
+          "content": "Formula"
+        },
+        {
+          "type": "formula",
+          "content": "Consumer Lag = Latest Offset - Committed Offset"
+        },
+        {
+          "type": "paragraph",
+          "content": "This is a simplified illustration for one partition."
+        },
+        {
+          "type": "heading",
+          "content": "Visualize consumer lag"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Partition",
+            "Committed offset",
+            "Latest offset",
+            "Lag"
+          ],
+          "rows": [
+            [
+              "Partition 0",
+              "8,000",
+              "10,000",
+              "2,000"
+            ],
+            [
+              "Partition 1",
+              "8,500",
+              "9,000",
+              "500"
+            ],
+            [
+              "Partition 2",
+              "7,000",
+              "12,000",
+              "5,000"
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Illustrative offset values. The bar represents the committed position relative to the latest offset."
+        },
+        {
+          "type": "paragraph",
+          "content": "Notice Partition 2 has the largest lag. That could indicate:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "One consumer is slower.",
+            "A particular partition has unusually heavy traffic.",
+            "A database query is taking too long.",
+            "A hot key is creating uneven distribution."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "How to check lag from the command line"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-consumer-groups.sh \\\n  --bootstrap-server localhost:9092 \\\n  --describe \\\n  --group inventory-group"
+        },
+        {
+          "type": "heading",
+          "content": "Example output"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "GROUP           TOPIC           PARTITION\ninventory-group orders.created  0\n\nCURRENT-OFFSET  LOG-END-OFFSET  LAG\n8000            10000           2000"
+        },
+        {
+          "type": "paragraph",
+          "content": "On Windows, use the corresponding .bat script in the Kafka bin/windows directory."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Interview point",
+          "content": "High consumer lag does not always mean Kafka is slow. It often means the application consuming the messages is unable to keep up."
+        },
+        {
+          "type": "paragraph",
+          "content": "Also monitor the rate of change in lag. A large but steadily decreasing backlog is different from a backlog that grows continuously."
+        }
+      ]
+    },
+    {
+      "id": "kafka-monitoring",
+      "title": "6. Kafka monitoring: how do companies monitor it?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "You cannot manage a production Kafka system by checking console logs manually. You need metrics, dashboards and alerts."
+        },
+        {
+          "type": "heading",
+          "content": "Common monitoring tools"
+        },
+        {
+          "type": "tool",
+          "name": "Prometheus",
+          "description": "Collects application and infrastructure metrics."
+        },
+        {
+          "type": "tool",
+          "name": "Grafana",
+          "description": "Builds dashboards and visualizes metrics."
+        },
+        {
+          "type": "tool",
+          "name": "Kafka UI",
+          "description": "Lets developers inspect topics, messages, consumer groups and broker information."
+        },
+        {
+          "type": "tool",
+          "name": "OpenTelemetry",
+          "description": "Provides instrumentation for traces, metrics and logs across services."
+        },
+        {
+          "type": "heading",
+          "content": "What should you monitor?"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Metric",
+            "Why it matters"
+          ],
+          "rows": [
+            [
+              "Consumer lag",
+              "Detects slow consumers"
+            ],
+            [
+              "Messages in/out per second",
+              "Measures traffic"
+            ],
+            [
+              "Request latency",
+              "Detects broker delays"
+            ],
+            [
+              "Under-replicated partitions",
+              "Indicates replication problems"
+            ],
+            [
+              "Offline partitions",
+              "Indicates availability problems"
+            ],
+            [
+              "Disk usage",
+              "Prevents storage exhaustion"
+            ],
+            [
+              "Network throughput",
+              "Identifies network bottlenecks"
+            ],
+            [
+              "Failed requests",
+              "Detects broker or client issues"
+            ],
+            [
+              "Rebalances",
+              "Detects consumer group instability"
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Monitoring Spring Boot"
+        },
+        {
+          "type": "paragraph",
+          "content": "Spring Boot Actuator and Micrometer can expose application metrics."
+        },
+        {
+          "type": "heading",
+          "content": "Add dependencies"
+        },
+        {
+          "type": "code",
+          "language": "xml",
+          "filename": "pom.xml",
+          "content": "<dependency>\n    <groupId>org.springframework.boot</groupId>\n    <artifactId>spring-boot-starter-actuator</artifactId>\n</dependency>\n\n<dependency>\n    <groupId>io.micrometer</groupId>\n    <artifactId>micrometer-registry-prometheus</artifactId>\n</dependency>"
+        },
+        {
+          "type": "heading",
+          "content": "Configure"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "management.endpoints.web.exposure.include=health,info,prometheus\n\nmanagement.endpoint.health.show-details=when_authorized\n\nmanagement.prometheus.metrics.export.enabled=true"
+        },
+        {
+          "type": "paragraph",
+          "content": "Your Prometheus endpoint is typically:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "http://localhost:8080/actuator/prometheus"
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Broker monitoring distinction",
+          "content": "This exposes Spring application metrics. It does not automatically give you every Kafka broker metric. For broker-level monitoring, configure Kafka JMX metrics and a suitable exporter or monitoring integration."
+        }
+      ]
+    },
+    {
+      "id": "kafka-jmx",
+      "title": "7. What is Kafka JMX?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "JMX stands for Java Management Extensions."
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka brokers and Java clients expose operational metrics through JMX."
+        },
+        {
+          "type": "paragraph",
+          "content": "Examples include:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Request processing time.",
+            "Network processor activity.",
+            "Bytes in and out.",
+            "Messages received.",
+            "Under-replicated partitions.",
+            "Consumer fetch metrics."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "A monitoring exporter can collect these metrics and expose them to Prometheus."
+        },
+        {
+          "type": "diagram",
+          "content": "Kafka Broker\n    |\n    | JMX metrics\n    v\nJMX Exporter\n    |\n    v\nPrometheus\n    |\n    v\nGrafana Dashboard"
+        },
+        {
+          "type": "paragraph",
+          "content": "This is a common observability setup, though the exact exporters and integrations depend on your Kafka distribution and deployment."
+        }
+      ]
+    },
+    {
+      "id": "kafka-ui",
+      "title": "8. Kafka UI — inspect your Kafka cluster",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "For your learning project, I recommend getting comfortable with a Kafka UI."
+        },
+        {
+          "type": "paragraph",
+          "content": "With a Kafka UI, you can:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "See all topics.",
+            "Inspect partitions.",
+            "View messages.",
+            "Inspect consumer groups.",
+            "Check consumer lag.",
+            "Inspect broker information."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "For your e-commerce application, you should be able to inspect:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "orders.created\norders.created.DLT\npayments.completed"
+        },
+        {
+          "type": "paragraph",
+          "content": "You should also be able to see:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "inventory-group\nnotification-group\npayment-service"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Debugging",
+          "content": "A UI is useful for debugging, but it doesn't replace proper monitoring or alerting."
+        }
+      ]
+    },
+    {
+      "id": "production-clusters",
+      "title": "9. Production deployment: Kafka clusters",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "So far, we've used one Kafka broker locally. That is fine for learning, but one broker is a single point of failure. If that broker goes down, your Kafka service becomes unavailable."
+        },
+        {
+          "type": "paragraph",
+          "content": "Production systems commonly use multiple brokers."
+        },
+        {
+          "type": "heading",
+          "content": "Three-broker cluster"
+        },
+        {
+          "type": "diagram",
+          "content": "Broker 1: Leader, Partition 0\nBroker 2: Replica, Partition 0\nBroker 3: Replica, Partition 0"
+        },
+        {
+          "type": "paragraph",
+          "content": "Illustrative replication of one partition."
+        },
+        {
+          "type": "paragraph",
+          "content": "Suppose a topic has replication factor = 3. Each partition has three replicas distributed across brokers, subject to the cluster's placement configuration."
+        },
+        {
+          "type": "paragraph",
+          "content": "One replica acts as leader and handles normal reads and writes. Other in-sync replicas follow it. If the leader fails, Kafka can elect another eligible in-sync replica."
+        },
+        {
+          "type": "heading",
+          "content": "Important production settings"
+        },
+        {
+          "type": "paragraph",
+          "content": "For a replicated topic:"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "replication.factor=3"
+        },
+        {
+          "type": "paragraph",
+          "content": "For producer durability:"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.acks=all\nspring.kafka.producer.properties.enable.idempotence=true"
+        },
+        {
+          "type": "paragraph",
+          "content": "A common broker/topic configuration is:"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "min.insync.replicas=2"
+        },
+        {
+          "type": "paragraph",
+          "content": "With replication factor 3 and minimum in-sync replicas 2, a write with acks=all requires at least two in-sync replicas to acknowledge it."
+        },
+        {
+          "type": "paragraph",
+          "content": "If fewer than two replicas remain in sync, Kafka rejects the write rather than accepting it with reduced durability."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Important",
+          "content": "Replication factor 3 does not mean your application can always tolerate two broker failures and continue writing. The min.insync.replicas requirement and the number of remaining in-sync replicas determine whether writes can continue."
+        },
+        {
+          "type": "paragraph",
+          "content": "Also, replication is not a substitute for backups or disaster recovery."
+        }
+      ]
+    },
+    {
+      "id": "kraft",
+      "title": "10. KRaft: how Kafka manages its cluster",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "You may have heard of ZooKeeper in older Kafka tutorials."
+        },
+        {
+          "type": "paragraph",
+          "content": "Historically, Kafka used ZooKeeper for cluster metadata management. Modern Kafka supports KRaft, which uses Kafka's own Raft-based metadata quorum instead."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Older architecture",
+            "Modern architecture"
+          ],
+          "rows": [
+            [
+              "ZooKeeper",
+              "KRaft"
+            ],
+            [
+              "Separate ZooKeeper cluster",
+              "Kafka metadata quorum"
+            ],
+            [
+              "More infrastructure components",
+              "Simpler cluster architecture"
+            ]
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Learning recommendation",
+          "content": "When learning Kafka today, focus on KRaft. For local development, you can run a single-node KRaft broker. For production, use an appropriately sized controller quorum and broker deployment rather than treating a single-node setup as highly available."
+        }
+      ]
+    },
+    {
+      "id": "kafka-security",
+      "title": "11. Kafka security",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "A production Kafka cluster should not be left openly accessible. There are three major security concepts."
+        },
+        {
+          "type": "heading",
+          "content": "A. SSL/TLS"
+        },
+        {
+          "type": "paragraph",
+          "content": "Encrypts network traffic between clients and brokers. This protects data as it travels over the network."
+        },
+        {
+          "type": "heading",
+          "content": "B. SASL"
+        },
+        {
+          "type": "paragraph",
+          "content": "Provides client authentication. Common SASL mechanisms include:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "SASL/PLAIN.",
+            "SASL/SCRAM.",
+            "SASL/OAUTHBEARER.",
+            "Kerberos-based SASL/GSSAPI."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "C. ACLs"
+        },
+        {
+          "type": "paragraph",
+          "content": "Access Control Lists define what a client is allowed to do."
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "order-service\n    WRITE -> orders.created\n\ninventory-service\n    READ  -> orders.created\n\nnotification-service\n    READ  -> orders.created"
+        },
+        {
+          "type": "paragraph",
+          "content": "This follows the principle of least privilege. The Order Service doesn't need permission to read every topic. Inventory Service doesn't need permission to publish arbitrary events."
+        },
+        {
+          "type": "heading",
+          "content": "Example Spring Boot SASL/SCRAM client configuration"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.properties.security.protocol=SASL_SSL\n\nspring.kafka.properties.sasl.mechanism=SCRAM-SHA-512\n\nspring.kafka.properties.sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username=\"${KAFKA_USERNAME}\" password=\"${KAFKA_PASSWORD}\";"
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Security warning",
+          "content": "This is an illustrative configuration. The broker must be configured with matching authentication, TLS certificates and ACLs. Keep secrets in a secure secrets manager or protected environment configuration, never hardcode credentials in Git."
+        }
+      ]
+    },
+    {
+      "id": "troubleshooting",
+      "title": "12. Common production failures and troubleshooting",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "These are situations you may actually encounter as a Java developer."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Problem",
+            "Possible cause",
+            "What to inspect"
+          ],
+          "rows": [
+            [
+              "Consumer receives nothing",
+              "Wrong topic/group, broker unavailable",
+              "Listener logs, topic and group"
+            ],
+            [
+              "Consumer lag increases",
+              "Slow processing",
+              "DB queries, concurrency, lag"
+            ],
+            [
+              "Duplicate events",
+              "Redelivery or publisher retry",
+              "Event IDs and offset commits"
+            ],
+            [
+              "Rebalancing frequently",
+              "Slow processing or unstable consumers",
+              "Poll interval and consumer health"
+            ],
+            [
+              "NotEnoughReplicas",
+              "Too few in-sync replicas",
+              "ISR and min ISR"
+            ],
+            [
+              "Serialization exception",
+              "Incompatible payload/schema",
+              "Serializer and schema"
+            ],
+            [
+              "TimeoutException",
+              "Broker/network or overload",
+              "Broker availability and latency"
+            ],
+            [
+              "DLT publishing fails",
+              "DLT unavailable or bad configuration",
+              "Topic partitions and producer logs"
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "A few useful debugging commands"
+        },
+        {
+          "type": "heading",
+          "content": "List topics"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-topics.sh \\\n  --bootstrap-server localhost:9092 \\\n  --list"
+        },
+        {
+          "type": "heading",
+          "content": "Describe a topic"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-topics.sh \\\n  --bootstrap-server localhost:9092 \\\n  --describe \\\n  --topic orders.created"
+        },
+        {
+          "type": "heading",
+          "content": "List consumer groups"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-consumer-groups.sh \\\n  --bootstrap-server localhost:9092 \\\n  --list"
+        },
+        {
+          "type": "heading",
+          "content": "Describe a consumer group"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-consumer-groups.sh \\\n  --bootstrap-server localhost:9092 \\\n  --describe \\\n  --group inventory-group"
+        },
+        {
+          "type": "heading",
+          "content": "Read messages"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "kafka-console-consumer.sh \\\n  --bootstrap-server localhost:9092 \\\n  --topic orders.created \\\n  --from-beginning"
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Production caution",
+          "content": "Use these commands carefully in production. For example, --from-beginning can produce a large amount of output if a topic has substantial retention history."
+        }
+      ]
+    },
+    {
+      "id": "spring-boot-production-config",
+      "title": "13. A practical production configuration for Spring Boot",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Here is a starting point for a durable producer:"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS}\n\nspring.kafka.producer.acks=all\n\nspring.kafka.producer.properties.enable.idempotence=true\n\nspring.kafka.producer.retries=10\n\nspring.kafka.producer.properties.delivery.timeout.ms=120000\n\nspring.kafka.producer.properties.request.timeout.ms=30000\n\nspring.kafka.producer.compression-type=snappy"
+        },
+        {
+          "type": "paragraph",
+          "content": "And a consumer:"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.consumer.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS}\n\nspring.kafka.consumer.group-id=inventory-group\n\nspring.kafka.consumer.enable-auto-commit=false\n\nspring.kafka.consumer.auto-offset-reset=earliest\n\nspring.kafka.consumer.max-poll-records=100\n\nspring.kafka.consumer.properties.isolation.level=read_committed\n\nspring.kafka.listener.ack-mode=record"
+        },
+        {
+          "type": "paragraph",
+          "content": "These properties need to be adapted to your application."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Understanding auto-offset-reset",
+          "content": "auto-offset-reset=earliest applies when the group has no valid committed offset. It does not mean every restart replays the entire topic."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Understanding read_committed",
+          "content": "read_committed is necessary when consuming transactional output that must exclude aborted records; it isn't a universal requirement for every Kafka consumer."
+        }
+      ]
+    },
+    {
+      "id": "production-readiness",
+      "title": "14. Your production readiness checklist",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Use this as a checklist when reviewing a Kafka-based microservice."
+        },
+        {
+          "type": "checklist",
+          "title": "Production readiness",
+          "items": [
+            {
+              "text": "Producer uses a suitable acknowledgment policy and idempotence.",
+              "completed": false
+            },
+            {
+              "text": "Topic partition count matches expected workload and ordering requirements.",
+              "completed": false
+            },
+            {
+              "text": "Replication factor and min.insync.replicas are configured appropriately.",
+              "completed": false
+            },
+            {
+              "text": "Consumer groups and partition assignments are understood.",
+              "completed": false
+            },
+            {
+              "text": "Consumer lag is monitored and alerts are configured.",
+              "completed": false
+            },
+            {
+              "text": "Consumer processing is idempotent.",
+              "completed": false
+            },
+            {
+              "text": "Retry and DLT behavior is configured and tested.",
+              "completed": false
+            },
+            {
+              "text": "Database writes and event publishing use a reliable pattern such as Outbox.",
+              "completed": false
+            },
+            {
+              "text": "Schema compatibility is managed.",
+              "completed": false
+            },
+            {
+              "text": "Broker metrics, application metrics and logs are monitored.",
+              "completed": false
+            },
+            {
+              "text": "TLS, authentication and ACLs are configured.",
+              "completed": false
+            },
+            {
+              "text": "Disk capacity, retention and disaster recovery are planned.",
+              "completed": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "practical-assignment",
+      "title": "15. Practical assignment: Diagnose a slow consumer",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Imagine your Inventory Service has the following situation:"
+        },
+        {
+          "type": "heading",
+          "content": "Current system metrics"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Metric",
+            "Value"
+          ],
+          "rows": [
+            [
+              "Incoming events",
+              "5,000 per second"
+            ],
+            [
+              "Processed events",
+              "2,000 per second"
+            ],
+            [
+              "Partitions",
+              "3"
+            ],
+            [
+              "Consumers",
+              "3"
+            ],
+            [
+              "Backlog",
+              "Growing by approximately 3,000 events/second"
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "What would you investigate first?"
+        }
+      ],
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Choose the best first action.",
+          "options": [
+            {
+              "id": "a",
+              "text": "Increase consumer count from 3 to 10 immediately."
+            },
+            {
+              "id": "b",
+              "text": "Inspect consumer lag, processing time and database bottlenecks."
+            },
+            {
+              "id": "c",
+              "text": "Increase Kafka retention to 30 days."
+            },
+            {
+              "id": "d",
+              "text": "Disable consumer offset commits."
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "First diagnose the bottleneck. Inspect lag, processing duration, database queries and resource usage. Increasing consumer count without identifying the bottleneck may not improve throughput, especially when partition count is limited."
+        }
+      ],
+      "buttonLabel": "Check answer"
+    },
+    {
+      "id": "learning-roadmap",
+      "title": "16. Your Kafka learning roadmap is complete",
+      "blocks": [
+        {
+          "type": "callout",
+          "variant": "success",
+          "title": "Kafka curriculum",
+          "content": "8 major parts covered."
+        },
+        {
+          "type": "list",
+          "items": [
+            "Kafka fundamentals: producers, consumers and brokers",
+            "Spring Boot Kafka microservices",
+            "Partitions, offsets, consumer groups and system design",
+            "Retries, DLT, idempotency and concurrency",
+            "Transactional Outbox, Inbox and Debezium",
+            "Kafka transactions and exactly-once semantics",
+            "Schema Registry, Avro and event evolution",
+            "Performance, monitoring and production deployment"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "recommended-next-step",
+      "title": "What I recommend doing now",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Don't jump immediately into another advanced Kafka topic. You have covered a lot of theory, and reading alone won't make you comfortable with Kafka in a real Java project."
+        },
+        {
+          "type": "heading",
+          "content": "Build one complete project that combines these concepts"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "E-commerce Event-Driven System",
+          "content": "A practical project integrating the major Kafka concepts from all eight parts."
+        },
+        {
+          "type": "list",
+          "items": [
+            "Order Service — Spring Boot, MySQL, Outbox.",
+            "Inventory Service — Spring Boot, MySQL, Inbox and idempotency.",
+            "Payment Service — Kafka consumer and payment state management.",
+            "Notification Service — independent consumer group.",
+            "Kafka — multiple topics, partitions, retry and DLT.",
+            "Schema Registry — Avro events.",
+            "Docker — local development environment.",
+            "Prometheus and Grafana — monitoring."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "My recommendation is to implement this in stages and test failures deliberately, not just make the happy path work."
+        }
+      ]
+    }
+  ],
+  "courseCompletion": {
+    "title": "Kafka curriculum",
+    "totalParts": 8,
+    "completedParts": [
+      {
+        "part": 1,
+        "title": "Kafka fundamentals: producers, consumers and brokers"
+      },
+      {
+        "part": 2,
+        "title": "Spring Boot Kafka microservices"
+      },
+      {
+        "part": 3,
+        "title": "Partitions, offsets, consumer groups and system design"
+      },
+      {
+        "part": 4,
+        "title": "Retries, DLT, idempotency and concurrency"
+      },
+      {
+        "part": 5,
+        "title": "Transactional Outbox, Inbox and Debezium"
+      },
+      {
+        "part": 6,
+        "title": "Kafka transactions and exactly-once semantics"
+      },
+      {
+        "part": 7,
+        "title": "Schema Registry, Avro and event evolution"
+      },
+      {
+        "part": 8,
+        "title": "Performance, monitoring and production deployment"
+      }
+    ],
+    "nextStep": "Build a complete E-commerce Event-Driven System using Spring Boot, Kafka, MySQL, Docker, Schema Registry, Prometheus and Grafana."
+  }
+}

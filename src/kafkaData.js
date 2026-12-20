@@ -1,6 +1,14 @@
 /* Zee Notes - Apache Kafka & EventFlow Project Data
-   Concise topic summaries with direct ChatGPT deep-dive links
+   Concise topic summaries with direct ChatGPT deep-dive links + full Kafka notes
 */
+import part1Notes from './kafkaNotesData/part1.json';
+import part2Notes from './kafkaNotesData/part2.json';
+import part3Notes from './kafkaNotesData/part3.json';
+import part4Notes from './kafkaNotesData/part4.json';
+import part5Notes from './kafkaNotesData/part5.json';
+import part6Notes from './kafkaNotesData/part6.json';
+import part7Notes from './kafkaNotesData/part7.json';
+import part8Notes from './kafkaNotesData/part8.json';
 
 export const kafkaCourse = {
     id: 'kafka-mastery',
@@ -77,6 +85,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158b88a138819182effea335046acb'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part1Notes
                 }
             ]
         },
@@ -100,6 +112,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158bf3184881919bf2069dddf160a9'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part2Notes
                 }
             ]
         },
@@ -123,6 +139,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158c68801081919449cc33184eb739'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part3Notes
                 }
             ]
         },
@@ -146,6 +166,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158caf95d0819186d5cd389bade411'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part4Notes
                 }
             ]
         },
@@ -169,6 +193,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158ce5134c8191bd24ed330b4f35a4'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part5Notes
                 }
             ]
         },
@@ -192,6 +220,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158d1b26e88191a953368894aa611d'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part6Notes
                 }
             ]
         },
@@ -215,6 +247,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158d6ac0f48191889683055e5ed539'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part7Notes
                 }
             ]
         },
@@ -238,6 +274,10 @@ export const kafkaCourse = {
                             url: 'https://chatgpt.com/s/t_6b158dc9eb6c819192e22aca0b409a9e'
                         }
                     ]
+                },
+                {
+                    type: 'notes',
+                    data: part8Notes
                 }
             ]
         },

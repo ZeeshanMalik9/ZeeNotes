@@ -42,7 +42,13 @@ const TableBlock = ({ title, headers, rows }) => {
                                         className={`p-4 text-sm md:text-base text-gray-700 dark:text-gray-300 ${cellIndex === 0 ? 'font-semibold text-gray-900 dark:text-gray-100' : ''
                                             }`}
                                     >
-                                        <div dangerouslySetInnerHTML={{ __html: cell.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') }} />
+                                        <div
+                                            dangerouslySetInnerHTML={{
+                                                __html: cell
+                                                    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                                                    .replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 font-mono text-xs md:text-sm">$1</code>')
+                                            }}
+                                        />
                                     </td>
                                 ))}
                             </tr>

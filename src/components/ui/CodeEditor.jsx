@@ -3,7 +3,7 @@ import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { Copy, Check } from 'lucide-react';
 
-const CodeEditor = ({ codeString, fileName = 'Example.jsx' }) => {
+const CodeEditor = ({ codeString, fileName = 'Example.jsx', language = 'javascript' }) => {
     const [copied, setCopied] = useState(false);
 
     const handleCopy = () => {
@@ -46,7 +46,7 @@ const CodeEditor = ({ codeString, fileName = 'Example.jsx' }) => {
             {/* Code Area */}
             <div className="relative overflow-x-auto">
                 <SyntaxHighlighter
-                    language="javascript"
+                    language={language}
                     style={vscDarkPlus}
                     showLineNumbers={true}
                     customStyle={{

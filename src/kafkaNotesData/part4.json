@@ -1,0 +1,788 @@
+{
+  "id": "kafka-part-4",
+  "title": "Kafka with Spring Boot — Part 4",
+  "part": 4,
+  "category": "Kafka with Spring Boot",
+  "subtitle": "Retry, Dead Letter Topics (DLT), Idempotency and Inventory Concurrency",
+  "description": "Learn how to build reliable Kafka consumers using retries, Dead Letter Topics, idempotency, database transactions and atomic inventory updates.",
+  "sections": [
+    {
+      "id": "introduction",
+      "title": "Introduction",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "In Part 3, we discussed why Kafka can deliver the same event more than once. Now let's solve the practical problems that occur when your Spring Boot consumer processes real business events."
+        },
+        {
+          "type": "heading",
+          "content": "Our existing architecture"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "Order Service",
+              "description": "Creates an order and publishes an event to orders.created."
+            },
+            {
+              "title": "Inventory Service",
+              "description": "Consumes the event and reserves stock."
+            },
+            {
+              "title": "Notification Service",
+              "description": "Consumes the event and sends confirmation."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Each service has its own consumer group. We'll focus on making the Inventory Service reliable."
+        }
+      ]
+    },
+    {
+      "id": "consumer-failures",
+      "title": "1. What happens when a consumer fails?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Imagine the Order Service publishes this event. The Inventory Service receives it and tries to update MySQL."
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"eventId\": \"e123\",\n  \"orderId\": 501,\n  \"productId\": \"P101\",\n  \"quantity\": 2\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "But what if MySQL is temporarily unavailable? Or what if the product doesn't exist? These are two different failures and treating them identically is a mistake."
+        },
+        {
+          "type": "heading",
+          "content": "Two categories of failures"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Failure",
+            "Example",
+            "Should we retry?"
+          ],
+          "rows": [
+            [
+              "Temporary",
+              "Database connection timeout",
+              "Yes"
+            ],
+            [
+              "Temporary",
+              "Network interruption",
+              "Yes"
+            ],
+            [
+              "Temporary",
+              "Temporary downstream service failure",
+              "Usually"
+            ],
+            [
+              "Permanent",
+              "Invalid event structure",
+              "No, after appropriate validation"
+            ],
+            [
+              "Permanent",
+              "Unknown product",
+              "Usually no"
+            ],
+            [
+              "Business rejection",
+              "Insufficient stock",
+              "Usually no automatic retry"
+            ]
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "A retry is useful only when the problem might disappear on its own. Retrying an invalid event 100 times won't fix it."
+        }
+      ]
+    },
+    {
+      "id": "dead-letter-topic",
+      "title": "2. What is a Dead Letter Topic?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "A Dead Letter Topic (DLT) is a separate Kafka topic where messages are sent after they fail processing and exhaust their configured retry attempts."
+        },
+        {
+          "type": "diagram",
+          "content": "orders.created\n      |\n      v\nInventory Consumer\n      |\n      v\nProcessing Attempt\n      |\n      v\n    Failed\n      |\n      v\n    Retry\n      |\n      v\nRetry until configured limit\n      |\n      v\norders.created.DLT\n      |\n      v\nFailed event stored for investigation and controlled replay"
+        },
+        {
+          "type": "paragraph",
+          "content": "The original message is not silently lost just because your application failed to process it. The error handler can publish it to the DLT after retries are exhausted."
+        },
+        {
+          "type": "heading",
+          "content": "How many retries?"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "content": "new FixedBackOff(1000L, 2L);"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Initial attempt: first processing.",
+            "Retry 1: wait 1 second.",
+            "Retry 2: wait another 1 second.",
+            "If the final retry fails, recover the event to the DLT."
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "3 total attempts. The second argument is the number of retries, not the total number of attempts."
+        }
+      ]
+    },
+    {
+      "id": "retry-dlt-implementation",
+      "title": "3. Implement retry and DLT in Spring Boot",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's configure this in your Inventory Service using Spring Kafka's DefaultErrorHandler and DeadLetterPublishingRecoverer."
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Add Kafka configuration"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "KafkaErrorConfig.java",
+          "content": "package com.zee.config;\n\nimport org.apache.kafka.common.TopicPartition;\n\nimport org.springframework.context.annotation.Bean;\nimport org.springframework.context.annotation.Configuration;\n\nimport org.springframework.kafka.core.KafkaTemplate;\nimport org.springframework.kafka.listener.DefaultErrorHandler;\nimport org.springframework.kafka.listener.DeadLetterPublishingRecoverer;\n\nimport org.springframework.util.backoff.FixedBackOff;\n\n@Configuration\npublic class KafkaErrorConfig {\n\n    @Bean\n    public DefaultErrorHandler errorHandler(\n            KafkaTemplate<String, Object> kafkaTemplate) {\n\n        DeadLetterPublishingRecoverer recoverer =\n                new DeadLetterPublishingRecoverer(\n                    kafkaTemplate,\n                    (record, exception) ->\n                        new TopicPartition(\n                            record.topic() + \".DLT\",\n                            record.partition()\n                        )\n                );\n\n        FixedBackOff backOff =\n                new FixedBackOff(1000L, 2L);\n\n        return new DefaultErrorHandler(\n                recoverer,\n                backOff\n        );\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Understanding the important parts"
+        },
+        {
+          "type": "concept",
+          "title": "DeadLetterPublishingRecoverer",
+          "description": "Publishes the failed event to a DLT. If the original topic is orders.created, the DLT becomes orders.created.DLT."
+        },
+        {
+          "type": "concept",
+          "title": "TopicPartition",
+          "description": "We are sending the event to the same partition number in the DLT. For this mapping, ensure the DLT has at least as many partitions as the original topic. Otherwise, publishing to a non-existent partition will fail."
+        },
+        {
+          "type": "concept",
+          "title": "FixedBackOff",
+          "description": "Waits one second between retries and allows two retries after the first attempt."
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Configure the KafkaTemplate"
+        },
+        {
+          "type": "paragraph",
+          "content": "Our recoverer needs a Kafka template that can publish the failed event. For this example, we use an object-valued template."
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "KafkaConfig.java",
+          "content": "@Bean\npublic KafkaTemplate<String, Object> kafkaTemplate(\n        ProducerFactory<String, Object> producerFactory) {\n\n    return new KafkaTemplate<>(producerFactory);\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Your producer factory must use compatible serializers. For JSON event payloads, use Spring Kafka's JSON serializer."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "If your existing application already has a typed KafkaTemplate<String, OrderCreatedEvent>, you can configure a suitable template for DLT publishing rather than replacing working producer configuration blindly."
+        },
+        {
+          "type": "heading",
+          "content": "Step 3: Configure your listener"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryConsumer.java",
+          "content": "@Service\npublic class InventoryConsumer {\n\n    @KafkaListener(\n        topics = \"orders.created\",\n        groupId = \"inventory-group\"\n    )\n    public void consume(OrderCreatedEvent event) {\n\n        System.out.println(\n            \"Received order: \" + event.orderId()\n        );\n\n        inventoryService.reserveStock(\n            event.productId(),\n            event.quantity()\n        );\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Configure the consumer"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.bootstrap-servers=localhost:9092\n\nspring.kafka.consumer.enable-auto-commit=false\n\nspring.kafka.listener.ack-mode=record"
+        },
+        {
+          "type": "paragraph",
+          "content": "record means the listener container manages acknowledgment after processing a record. The error handler participates in retry and recovery."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "You don't need manual acknowledgment for this particular example."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Don't automatically retry every exception. For permanent exceptions, you can configure the error handler to skip retries and send the record directly to the DLT using addNotRetryableExceptions(...). Use your actual exception classes, not arbitrary exception names."
+        },
+        {
+          "type": "paragraph",
+          "content": "The DLT topic should be provisioned and monitored. Don't assume it exists or that its publishing can never fail."
+        }
+      ]
+    },
+    {
+      "id": "idempotency",
+      "title": "4. The next major problem: Duplicate events",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Now suppose the Inventory Service receives the same event twice."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Original stock:\nProduct P101 = 10"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"eventId\": \"e123\",\n  \"productId\": \"P101\",\n  \"quantity\": 2\n}"
+        },
+        {
+          "type": "heading",
+          "content": "What happens without idempotency?"
+        },
+        {
+          "type": "list",
+          "items": [
+            "First delivery: 10 - 2 = 8",
+            "Second delivery: 8 - 2 = 6"
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "But the customer ordered only two units. This is why we need idempotency."
+        },
+        {
+          "type": "heading",
+          "content": "What is idempotency?"
+        },
+        {
+          "type": "paragraph",
+          "content": "An operation is idempotent when performing it multiple times has the same business effect as performing it once."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Process event e123 first time  -> Deduct 2\nProcess event e123 second time -> Ignore\nProcess event e123 third time  -> Ignore\n\nFinal stock = 8"
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Create a processed events table"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "filename": "processed_events.sql",
+          "content": "CREATE TABLE processed_events (\n    event_id VARCHAR(100) PRIMARY KEY,\n    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n);"
+        },
+        {
+          "type": "paragraph",
+          "content": "The primary key is important. It prevents the database from storing the same event ID twice."
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Create the entity"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "ProcessedEvent.java",
+          "content": "@Entity\n@Table(name = \"processed_events\")\npublic class ProcessedEvent {\n\n    @Id\n    private String eventId;\n\n    private LocalDateTime processedAt;\n\n    public ProcessedEvent() {\n    }\n\n    public ProcessedEvent(String eventId) {\n        this.eventId = eventId;\n        this.processedAt = LocalDateTime.now();\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Step 3: Create the repository"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "ProcessedEventRepository.java",
+          "content": "public interface ProcessedEventRepository\n        extends JpaRepository<ProcessedEvent, String> {\n\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Step 4: Add idempotency logic"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryService.java",
+          "content": "@Service\npublic class InventoryService {\n\n    private final ProcessedEventRepository processedRepo;\n    private final InventoryRepository inventoryRepo;\n\n    public InventoryService(\n            ProcessedEventRepository processedRepo,\n            InventoryRepository inventoryRepo) {\n\n        this.processedRepo = processedRepo;\n        this.inventoryRepo = inventoryRepo;\n    }\n\n    @Transactional\n    public void reserveStock(OrderCreatedEvent event) {\n\n        if (processedRepo.existsById(event.eventId().toString())) {\n            System.out.println(\"Duplicate event ignored\");\n            return;\n        }\n\n        // Update inventory here\n\n        processedRepo.save(\n            new ProcessedEvent(event.eventId().toString())\n        );\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Why must both operations share one database transaction?"
+        },
+        {
+          "type": "paragraph",
+          "content": "Inventory modification and processed-event insertion must happen in the same database transaction."
+        },
+        {
+          "type": "heading",
+          "content": "Situation A: Everything succeeds"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Check whether event was processed.",
+            "Deduct stock.",
+            "Save event ID.",
+            "Commit transaction."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Situation B: Application crashes during processing"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Deduct stock.",
+            "Database transaction fails before commit.",
+            "Rollback transaction.",
+            "Kafka can deliver the event again."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Because both database operations share a transaction, they commit or roll back together."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "existsById() followed by save() alone is not sufficient when multiple threads process the same event concurrently. Both could pass the existence check."
+        },
+        {
+          "type": "paragraph",
+          "content": "The unique primary key is the final protection. In a production implementation, handle a duplicate-key race as a duplicate outcome with proper transaction rollback boundaries. Don't catch a database constraint exception and continue using the same failed transaction."
+        }
+      ]
+    },
+    {
+      "id": "inventory-concurrency",
+      "title": "5. Another serious problem: Inventory overselling",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Even if duplicate events are handled, you can still oversell stock."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Product P101 stock = 1"
+        },
+        {
+          "type": "paragraph",
+          "content": "Two different customers order the last item simultaneously."
+        },
+        {
+          "type": "heading",
+          "content": "Two concurrent requests"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "Consumer A",
+              "description": "Reads stock = 1 and wants 1 item."
+            },
+            {
+              "title": "Consumer B",
+              "description": "Reads stock = 1 and wants 1 item."
+            }
+          ]
+        },
+        {
+          "type": "diagram",
+          "content": "Consumer A reads stock = 1\nConsumer B reads stock = 1\n        |\n        v\nBoth read before either writes\n        |\n        v\nA succeeds\nB succeeds\n        |\n        v\nBoth may believe they reserved the last item."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "This is a race condition."
+        },
+        {
+          "type": "heading",
+          "content": "Solution: Atomic database update"
+        },
+        {
+          "type": "paragraph",
+          "content": "Instead of reading stock first and then updating it, let the database perform the check and deduction in one statement."
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "content": "UPDATE inventory\nSET available_quantity = available_quantity - :quantity\nWHERE product_id = :productId\nAND available_quantity >= :quantity;"
+        },
+        {
+          "type": "heading",
+          "content": "Check the number of affected rows"
+        },
+        {
+          "type": "list",
+          "items": [
+            "1 row updated: stock successfully reserved.",
+            "0 rows updated: product doesn't exist or stock is insufficient."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Spring Data JPA implementation"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryRepository.java",
+          "content": "public interface InventoryRepository\n        extends JpaRepository<Inventory, Long> {\n\n    @Modifying\n    @Query(\"\"\"\n        UPDATE Inventory i\n        SET i.availableQuantity =\n            i.availableQuantity - :quantity\n        WHERE i.productId = :productId\n        AND i.availableQuantity >= :quantity\n    \"\"\")\n    int reserveStock(\n        String productId,\n        Integer quantity\n    );\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Service implementation"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryService.java",
+          "content": "@Transactional\npublic void reserveStock(OrderCreatedEvent event) {\n\n    if (processedRepo.existsById(event.eventId().toString())) {\n        return;\n    }\n\n    int updatedRows = inventoryRepo.reserveStock(\n        event.productId(),\n        event.quantity()\n    );\n\n    if (updatedRows == 0) {\n        throw new InsufficientStockException(\n            \"Product unavailable or insufficient stock\"\n        );\n    }\n\n    processedRepo.save(\n        new ProcessedEvent(event.eventId().toString())\n    );\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Three important concepts working together"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Idempotency prevents duplicate business processing.",
+            "Atomic SQL prevents overselling due to concurrent updates.",
+            "Database transactions ensure inventory and event tracking are committed together."
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "For the duplicate-event race, retain the unique event ID constraint and handle its violation correctly, as explained above."
+        }
+      ]
+    },
+    {
+      "id": "dlt-handling",
+      "title": "6. What should happen to a failed DLT event?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "A DLT isn't a dustbin where messages are forgotten."
+        },
+        {
+          "type": "list",
+          "items": [
+            "Monitor the DLT for new messages.",
+            "Inspect the event and exception metadata.",
+            "Identify the root cause.",
+            "Fix the application or data problem.",
+            "Replay the event through a controlled process."
+          ]
+        },
+        {
+          "type": "diagram",
+          "content": "orders.created.DLT\n        |\n        v\nInvestigation\n        |\n        v\nFix the issue\n        |\n        v\nControlled replay\n        |\n        v\nInventory Service"
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Don't build a system that automatically sends failed messages from the DLT straight back to the original topic without limits. That can create an infinite failure loop."
+        }
+      ]
+    },
+    {
+      "id": "retry-types",
+      "title": "7. Understand the three different types of retries",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "These are not interchangeable."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Retry type",
+            "What it handles"
+          ],
+          "rows": [
+            [
+              "Producer retry",
+              "Kafka broker temporarily unavailable while publishing."
+            ],
+            [
+              "Consumer retry",
+              "Event processing fails inside your consumer."
+            ],
+            [
+              "HTTP/API retry",
+              "A remote API call temporarily fails."
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Examples"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Order Service cannot publish to Kafka: producer retry.",
+            "Inventory Service cannot connect to MySQL: consumer retry.",
+            "Notification Service cannot reach an SMS provider: HTTP retry."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Each needs its own limits, timeouts, and failure handling."
+        }
+      ]
+    },
+    {
+      "id": "testing",
+      "title": "8. Test your implementation",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Try these tests in your project."
+        },
+        {
+          "type": "checklist",
+          "title": "Part 4 practical checklist",
+          "items": [
+            {
+              "id": "test-stock",
+              "text": "Publish an order event and verify stock is deducted."
+            },
+            {
+              "id": "test-retry",
+              "text": "Temporarily make the consumer's database operation fail and observe retry attempts."
+            },
+            {
+              "id": "test-dlt",
+              "text": "Verify the event reaches orders.created.DLT after retries are exhausted."
+            },
+            {
+              "id": "test-idempotency",
+              "text": "Publish the same eventId twice and verify stock is deducted only once."
+            },
+            {
+              "id": "test-concurrency",
+              "text": "Start two concurrent requests for the last available item and verify only one succeeds."
+            },
+            {
+              "id": "test-rollback",
+              "text": "Verify that a failed inventory transaction does not leave a processed_events record."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dual-write-problem",
+      "title": "9. Important limitation in our original Part 2 implementation",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Remember that we saved the order in MySQL and then published an event to Kafka."
+        },
+        {
+          "type": "paragraph",
+          "content": "Even if the service method has @Transactional, a normal MySQL transaction and a Kafka publish are not automatically one atomic transaction."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "1. Save order to MySQL.\n2. Publish event to Kafka.\n3. MySQL transaction fails."
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka might already have received the event, even though the order wasn't committed."
+        },
+        {
+          "type": "paragraph",
+          "content": "Or the database commit may succeed while Kafka publishing fails."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "This is called the Dual Write Problem."
+        },
+        {
+          "type": "paragraph",
+          "content": "Our retry and idempotency improvements help with consumer reliability, but they do not solve this producer-side problem. We'll solve it in the next lesson."
+        }
+      ]
+    },
+    {
+      "id": "knowledge-check",
+      "title": "Part 4 knowledge check",
+      "description": "Test your understanding.",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "A consumer processes an event, updates MySQL, and crashes before committing its Kafka offset. What can happen?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Kafka deletes the event"
+            },
+            {
+              "id": "b",
+              "text": "The event may be delivered again"
+            },
+            {
+              "id": "c",
+              "text": "Kafka automatically reverses MySQL changes"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "If the offset was not committed, Kafka can deliver the record again. This is why consumers need idempotent business processing."
+        },
+        {
+          "id": "q2",
+          "question": "FixedBackOff(1000L, 3L) means:",
+          "options": [
+            {
+              "id": "a",
+              "text": "3 total attempts"
+            },
+            {
+              "id": "b",
+              "text": "1 total attempt"
+            },
+            {
+              "id": "c",
+              "text": "1 initial attempt plus 3 retries"
+            }
+          ],
+          "correctAnswer": "c",
+          "explanation": "The first argument is the delay between retries in milliseconds. The second argument is the number of retries after the initial attempt."
+        },
+        {
+          "id": "q3",
+          "question": "What is the purpose of a DLT?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Store events that couldn't be processed successfully"
+            },
+            {
+              "id": "b",
+              "text": "Replace the original Kafka topic"
+            },
+            {
+              "id": "c",
+              "text": "Automatically delete invalid events"
+            }
+          ],
+          "correctAnswer": "a",
+          "explanation": "A Dead Letter Topic stores records that could not be processed after the configured retry and recovery process."
+        },
+        {
+          "id": "q4",
+          "question": "Why use an atomic conditional SQL update for inventory?",
+          "options": [
+            {
+              "id": "a",
+              "text": "To increase Kafka partitions"
+            },
+            {
+              "id": "b",
+              "text": "To prevent concurrent requests from overselling stock"
+            },
+            {
+              "id": "c",
+              "text": "To avoid JSON serialization"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "The database checks available stock and deducts the requested quantity in one atomic update, preventing concurrent requests from both reserving the same final item."
+        }
+      ]
+    }
+  ],
+  "keyTakeaways": [
+    {
+      "term": "Retry",
+      "meaning": "Try processing a failed operation again when the failure may be temporary."
+    },
+    {
+      "term": "Dead Letter Topic",
+      "meaning": "Stores events that could not be processed successfully after configured retries."
+    },
+    {
+      "term": "Idempotency",
+      "meaning": "Ensures processing the same event multiple times produces the same business effect as processing it once."
+    },
+    {
+      "term": "Processed Events Table",
+      "meaning": "Stores event IDs to identify and ignore duplicate events."
+    },
+    {
+      "term": "Atomic SQL Update",
+      "meaning": "Checks a condition and updates inventory in a single database operation."
+    },
+    {
+      "term": "Database Transaction",
+      "meaning": "Ensures inventory changes and processed-event tracking commit or roll back together."
+    },
+    {
+      "term": "Race Condition",
+      "meaning": "Occurs when concurrent operations access or modify shared data in an unsafe order."
+    },
+    {
+      "term": "Dual Write Problem",
+      "meaning": "Occurs when a service must update a database and publish an event to Kafka, but the two operations are not automatically atomic."
+    }
+  ],
+  "nextLesson": {
+    "part": 5,
+    "title": "Transactional Outbox Pattern",
+    "description": "Learn how to solve the dual-write problem using reliable database-to-Kafka event publishing.",
+    "topics": [
+      "Outbox database table",
+      "Spring Boot transactional event publishing",
+      "Scheduled publisher or CDC (Change Data Capture)",
+      "Debezium",
+      "Duplicate event handling and the Inbox pattern",
+      "How companies reliably publish database changes to Kafka"
+    ],
+    "keyIdea": "Save the business data and the event record in the same database transaction. Then publish the event to Kafka separately, without risking a missing event due to a database/Kafka dual write.",
+    "goal": "Move from a basic Kafka application toward a more production-oriented event-driven architecture."
+  }
+}

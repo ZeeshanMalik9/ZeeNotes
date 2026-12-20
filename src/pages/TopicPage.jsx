@@ -10,6 +10,7 @@ import TheoryBlock from '../components/blocks/TheoryBlock';
 import ExampleBlock from '../components/blocks/ExampleBlock';
 import TableBlock from '../components/blocks/TableBlock';
 import LinkBlock from '../components/blocks/LinkBlock';
+import RichNotesBlock from '../components/blocks/RichNotesBlock';
 
 // New High-End UI Components
 import CodeEditor from '../components/ui/CodeEditor';
@@ -211,10 +212,20 @@ const TopicPage = () => {
                                         return <TableBlock {...block} />;
                                     case 'link':
                                         return <LinkBlock {...block} />;
+                                    case 'notes':
+                                        return <RichNotesBlock data={block.data} />;
                                     default:
                                         return null;
                                 }
                             };
+
+                            if (block.type === 'notes') {
+                                return (
+                                    <div key={index} id={`block-${index}`} className="scroll-mt-32">
+                                        {renderBlock()}
+                                    </div>
+                                );
+                            }
 
                             return (
                                 <ScrollReveal key={index}>

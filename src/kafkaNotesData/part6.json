@@ -1,0 +1,706 @@
+{
+  "id": "kafka-part-6",
+  "title": "Kafka with Spring Boot — Part 6",
+  "part": 6,
+  "category": "Kafka with Spring Boot",
+  "subtitle": "Kafka Transactions, Exactly-Once Semantics and Spring Boot Implementation",
+  "description": "Understand Kafka delivery semantics, transactional producers, transaction coordinators, producer fencing, read_committed isolation, and how to implement Kafka transactions using Spring Boot.",
+  "sections": [
+    {
+      "id": "introduction",
+      "title": "Introduction",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "In Part 5, we learned how the Outbox Pattern prevents the dual-write problem between MySQL and Kafka. Now we're going one level deeper."
+        },
+        {
+          "type": "paragraph",
+          "content": "Imagine your application receives an event, processes it, and publishes another event."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Order Service\n     |\n     v\norders.created\n     |\n     v\nPayment Service\n     |\n     v\npayments.completed"
+        },
+        {
+          "type": "paragraph",
+          "content": "What happens if Payment Service publishes payments.completed, but crashes before committing the offset of orders.created?"
+        },
+        {
+          "type": "paragraph",
+          "content": "When it restarts, it might process the same order again and publish another payment event."
+        },
+        {
+          "type": "paragraph",
+          "content": "This is where Kafka transactions become useful. But first, understand three delivery guarantees."
+        }
+      ]
+    },
+    {
+      "id": "delivery-semantics",
+      "title": "1. Three delivery semantics",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "These are fundamental concepts in distributed systems."
+        },
+        {
+          "type": "heading",
+          "content": "A. At-most-once delivery"
+        },
+        {
+          "type": "paragraph",
+          "content": "The message is acknowledged before processing."
+        },
+        {
+          "type": "diagram",
+          "content": "Receive event\n     |\n     v\nCommit offset\n     |\n     v\nProcess event\n     |\n     v\nApplication crashes"
+        },
+        {
+          "type": "paragraph",
+          "content": "If the application crashes after committing the offset but before completing the operation, Kafka won't normally redeliver that event to the same consumer group."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Possible message loss."
+        },
+        {
+          "type": "heading",
+          "content": "B. At-least-once delivery"
+        },
+        {
+          "type": "paragraph",
+          "content": "The message is processed before its offset is committed."
+        },
+        {
+          "type": "diagram",
+          "content": "Receive event\n     |\n     v\nProcess event\n     |\n     v\nCommit offset"
+        },
+        {
+          "type": "paragraph",
+          "content": "What if the application crashes between processing and committing? Kafka may deliver the same event again."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Possible duplicate processing."
+        },
+        {
+          "type": "paragraph",
+          "content": "This is a common production approach because duplicates can be handled using idempotency."
+        },
+        {
+          "type": "heading",
+          "content": "C. Exactly-once processing"
+        },
+        {
+          "type": "paragraph",
+          "content": "The goal is that the operation's result is visible exactly once, even if the application retries or recovers after a failure."
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka supports exactly-once processing for Kafka-to-Kafka workflows using transactions."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Kafka exactly-once semantics do not automatically guarantee exactly-once updates in MySQL, PostgreSQL, or an external API."
+        }
+      ]
+    },
+    {
+      "id": "kafka-transactions",
+      "title": "2. What is a Kafka transaction?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Think of a Kafka transaction like a database transaction."
+        },
+        {
+          "type": "heading",
+          "content": "MySQL transaction example"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "content": "START TRANSACTION;\n\nUPDATE accounts\nSET balance = balance - 500\nWHERE account_id = 1;\n\nINSERT INTO transactions(account_id, amount)\nVALUES (1, 500);\n\nCOMMIT;"
+        },
+        {
+          "type": "paragraph",
+          "content": "Either both database changes commit or neither does."
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka transactions provide a similar atomicity guarantee for Kafka writes and, when configured correctly, consumed offsets."
+        },
+        {
+          "type": "heading",
+          "content": "Example Kafka workflow"
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Input topic:\norders.created\n\nOutput topic:\npayments.completed"
+        },
+        {
+          "type": "diagram",
+          "content": "Kafka transaction\n\nRead input event\norders.created\n        |\n        v\nOne atomic Kafka transaction\n        |\n        +---------------------+\n        |                     |\n        v                     v\nPublish output          Commit input offset\npayments.completed\n        |                     |\n        +----------+----------+\n                   |\n                   v\n          Both commit or abort"
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka can commit the output event and input offset together."
+        },
+        {
+          "type": "paragraph",
+          "content": "If the transaction aborts, consumers configured with read_committed won't see its aborted output records."
+        },
+        {
+          "type": "paragraph",
+          "content": "This avoids a common failure where an output event becomes visible, the input offset isn't committed, the input event is processed again, and a second output event becomes visible."
+        }
+      ]
+    },
+    {
+      "id": "transaction-internals",
+      "title": "3. How does Kafka implement transactions?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Kafka uses a transaction coordinator to manage producer transactions."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Concept",
+            "Meaning"
+          ],
+          "rows": [
+            [
+              "Transactional producer",
+              "Producer that writes inside Kafka transactions."
+            ],
+            [
+              "transactional.id",
+              "Stable identifier used to identify a transactional producer."
+            ],
+            [
+              "Transaction coordinator",
+              "Broker-side component managing transactions."
+            ],
+            [
+              "Commit",
+              "Makes transaction's records visible to read_committed consumers."
+            ],
+            [
+              "Abort",
+              "Marks the transaction's records as aborted."
+            ],
+            [
+              "read_committed",
+              "Consumer reads only committed transactional records."
+            ],
+            [
+              "read_uncommitted",
+              "Consumer can also read aborted transactional records."
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "What is transactional.id?"
+        },
+        {
+          "type": "paragraph",
+          "content": "It identifies a transactional producer."
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.transaction-id-prefix=payment-service-"
+        },
+        {
+          "type": "paragraph",
+          "content": "Spring Kafka generates transactional producer IDs using this prefix."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "For a distributed application, this prefix must be unique per application instance. Don't give multiple simultaneously running instances the same static prefix."
+        },
+        {
+          "type": "paragraph",
+          "content": "The broker uses transactional IDs and producer epochs to fence off older producer instances that might still be operating after a restart or reassignment."
+        },
+        {
+          "type": "heading",
+          "content": "What is producer fencing?"
+        },
+        {
+          "type": "paragraph",
+          "content": "Producer fencing prevents a stale producer from continuing to write transactions using the same transactional identity after a newer producer instance takes over."
+        },
+        {
+          "type": "paragraph",
+          "content": "Imagine an old instance is still running after a new instance takes over. Kafka can prevent the stale producer from continuing to write transactions using the same transactional identity."
+        }
+      ]
+    },
+    {
+      "id": "spring-boot-configuration",
+      "title": "4. Configure Kafka transactions in Spring Boot",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's build a small transaction example."
+        },
+        {
+          "type": "list",
+          "items": [
+            "orders.created as the input topic.",
+            "payments.completed as the output topic.",
+            "payment-service as the consumer group."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Configure application properties"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.bootstrap-servers=localhost:9092\n\nspring.kafka.consumer.group-id=payment-service\n\nspring.kafka.consumer.enable-auto-commit=false\n\nspring.kafka.consumer.key-deserializer=org.apache.kafka.common.serialization.StringDeserializer\n\nspring.kafka.consumer.value-deserializer=org.apache.kafka.common.serialization.StringDeserializer\n\nspring.kafka.consumer.properties.isolation.level=read_committed\n\nspring.kafka.producer.key-serializer=org.apache.kafka.common.serialization.StringSerializer\n\nspring.kafka.producer.value-serializer=org.apache.kafka.common.serialization.StringSerializer\n\nspring.kafka.producer.transaction-id-prefix=payment-service-${INSTANCE_ID:local}-"
+        },
+        {
+          "type": "heading",
+          "content": "Important transaction property"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.transaction-id-prefix=payment-service-${INSTANCE_ID:local}-"
+        },
+        {
+          "type": "paragraph",
+          "content": "For local development, INSTANCE_ID defaults to local. For multiple instances, give each instance a unique value through its environment configuration."
+        },
+        {
+          "type": "paragraph",
+          "content": "For example, separate instances could use different values such as instance-1 and instance-2."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "These examples target Spring Boot 3.x with a compatible Spring Kafka version. Use the Spring Kafka version managed by your Spring Boot dependency management rather than randomly mixing versions."
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Create a Kafka listener"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "PaymentConsumer.java",
+          "content": "@Service\npublic class PaymentConsumer {\n\n    private final KafkaTemplate<String, String> kafkaTemplate;\n\n    public PaymentConsumer(\n            KafkaTemplate<String, String> kafkaTemplate) {\n\n        this.kafkaTemplate = kafkaTemplate;\n    }\n\n    @KafkaListener(\n        topics = \"orders.created\",\n        groupId = \"payment-service\"\n    )\n    public void processOrder(String message) {\n\n        System.out.println(\"Received: \" + message);\n\n        String paymentEvent =\n            \"Payment completed for: \" + message;\n\n        kafkaTemplate.send(\n            \"payments.completed\",\n            paymentEvent\n        );\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This listener alone is not enough to guarantee a Kafka transaction. We need to ensure the listener's offset and output records participate in the same transaction."
+        },
+        {
+          "type": "heading",
+          "content": "Step 3: Configure the Kafka transaction manager"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "KafkaTransactionConfig.java",
+          "content": "@Configuration\npublic class KafkaTransactionConfig {\n\n    @Bean\n    public KafkaTransactionManager<String, String>\n            kafkaTransactionManager(\n                ProducerFactory<String, String> producerFactory) {\n\n        return new KafkaTransactionManager<>(\n            producerFactory\n        );\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Spring Boot configures transactional producer support when the transaction ID prefix is supplied."
+        },
+        {
+          "type": "paragraph",
+          "content": "The transaction manager above can be used to manage Kafka transactions in Spring."
+        },
+        {
+          "type": "heading",
+          "content": "Step 4: Connect the listener container to the transaction manager"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "KafkaListenerConfig.java",
+          "content": "@Configuration\npublic class KafkaListenerConfig {\n\n    @Bean\n    public ConcurrentKafkaListenerContainerFactory<String, String>\n            kafkaListenerContainerFactory(\n                ConsumerFactory<String, String> consumerFactory,\n                KafkaTransactionManager<String, String> transactionManager) {\n\n        var factory =\n            new ConcurrentKafkaListenerContainerFactory<String, String>();\n\n        factory.setConsumerFactory(consumerFactory);\n\n        factory.getContainerProperties()\n               .setKafkaAwareTransactionManager(transactionManager);\n\n        return factory;\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This tells Spring Kafka to execute listener processing within a Kafka transaction."
+        },
+        {
+          "type": "paragraph",
+          "content": "The container handles sending the consumed offsets to Kafka as part of the transaction when the listener completes successfully."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "For this example, use a record-oriented listener and let the container manage offsets. Don't mix manual acknowledgment with this setup unless you understand the transaction and acknowledgment semantics."
+        },
+        {
+          "type": "heading",
+          "content": "Step 5: Consume output with read_committed"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.consumer.properties.isolation.level=read_committed"
+        },
+        {
+          "type": "paragraph",
+          "content": "This matters because an aborted transaction can leave records in the Kafka log."
+        },
+        {
+          "type": "paragraph",
+          "content": "A read_committed consumer will not expose those aborted records as successful output."
+        },
+        {
+          "type": "paragraph",
+          "content": "It reads only committed transactional records, subject to the partition's last stable offset."
+        }
+      ]
+    },
+    {
+      "id": "transaction-failure",
+      "title": "5. What happens when the transaction fails?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's simulate a failure."
+        },
+        {
+          "type": "diagram",
+          "content": "1. Receive orders.created\n2. Begin Kafka transaction\n3. Publish payments.completed\n4. Application throws exception\n5. Transaction aborts"
+        },
+        {
+          "type": "heading",
+          "content": "Result"
+        },
+        {
+          "type": "list",
+          "items": [
+            "payments.completed is not visible to read_committed consumers.",
+            "The consumed offset is not committed as part of the failed transaction.",
+            "The input event can be processed again."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Failure scenario"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Receive order event.",
+            "Start Kafka transaction.",
+            "Publish payment event.",
+            "Processing fails.",
+            "Transaction aborted.",
+            "Input event can be delivered again."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka hasn't necessarily removed the aborted record physically from the log. The important point is that read_committed consumers don't expose it as committed output."
+        }
+      ]
+    },
+    {
+      "id": "mysql-exactly-once",
+      "title": "6. Does Kafka exactly-once work with MySQL?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "This is the most important question in this lesson."
+        },
+        {
+          "type": "paragraph",
+          "content": "Suppose Payment Service performs the following operation."
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "content": "@Transactional\npublic void processPayment(OrderCreatedEvent event) {\n\n    paymentRepository.save(\n        new Payment(event.orderId(), event.amount())\n    );\n\n    kafkaTemplate.send(\n        \"payments.completed\",\n        \"Payment completed\"\n    );\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Is this automatically exactly-once?"
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "No. MySQL and Kafka have separate transaction boundaries."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "1. Save payment in MySQL.\n2. Kafka transaction commits.\n3. MySQL transaction rolls back."
+        },
+        {
+          "type": "paragraph",
+          "content": "Now Kafka says payment completed, but the database doesn't contain the payment. The reverse ordering can create the opposite problem."
+        },
+        {
+          "type": "heading",
+          "content": "How do we solve it?"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "Database-to-Kafka publishing",
+              "description": "Use the Transactional Outbox Pattern from Part 5."
+            },
+            {
+              "title": "Kafka-to-database processing",
+              "description": "Use the Inbox Pattern, unique event IDs, and update business data and insert the inbox record in one database transaction."
+            },
+            {
+              "title": "External payment providers",
+              "description": "Use an idempotency key supported by the provider, store payment state and reconcile uncertain outcomes. Never assume an HTTP timeout means the payment failed."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "three-guarantees",
+      "title": "7. Understand the difference between three guarantees",
+      "blocks": [
+        {
+          "type": "table",
+          "headers": [
+            "Guarantee",
+            "What it protects"
+          ],
+          "rows": [
+            [
+              "Kafka producer idempotence",
+              "Duplicate writes caused by producer retries."
+            ],
+            [
+              "Kafka transactions",
+              "Atomic Kafka output and input-offset processing."
+            ],
+            [
+              "Application idempotency",
+              "Duplicate business effects in external systems."
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "These solve different problems."
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "content": "spring.kafka.producer.properties.enable.idempotence=true"
+        },
+        {
+          "type": "paragraph",
+          "content": "Enabling producer idempotence does not make your Inventory Service idempotent."
+        },
+        {
+          "type": "paragraph",
+          "content": "It helps prevent duplicates caused by producer retries within Kafka's supported producer semantics. It does not stop your application from intentionally publishing the same business event twice."
+        }
+      ]
+    },
+    {
+      "id": "transactions-vs-outbox",
+      "title": "8. Kafka transactions vs Outbox Pattern",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "You now know two important patterns."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Feature",
+            "Kafka Transactions",
+            "Transactional Outbox"
+          ],
+          "rows": [
+            [
+              "Main purpose",
+              "Atomic Kafka operations.",
+              "Reliable DB-to-Kafka event publishing."
+            ],
+            [
+              "Includes MySQL transaction?",
+              "No, not automatically.",
+              "Yes, for business write and outbox row."
+            ],
+            [
+              "Can prevent duplicate Kafka output in its scope?",
+              "Yes, with proper transactional processing.",
+              "No, consumer idempotency is still needed."
+            ],
+            [
+              "Useful for",
+              "Kafka-to-Kafka pipelines.",
+              "Microservices with relational databases."
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "In a real system, you may use both."
+        },
+        {
+          "type": "diagram",
+          "content": "Order Service\n     |\n     v\nMySQL + Outbox\n     |\n     v\nDebezium\n     |\n     v\nKafka\n     |\n     v\nPayment Service\n     |\n     +----> MySQL + Inbox\n     |\n     +----> Kafka transaction\n                  |\n                  v\n           payments.completed"
+        },
+        {
+          "type": "paragraph",
+          "content": "This combines reliable database event creation, duplicate-safe business processing, and atomic Kafka-to-Kafka publishing."
+        }
+      ]
+    },
+    {
+      "id": "knowledge-check",
+      "title": "9. Test your understanding",
+      "description": "Part 6 quiz.",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "A Kafka transaction publishes an output event, but the transaction aborts. What does a read_committed consumer see?",
+          "options": [
+            {
+              "id": "a",
+              "text": "The aborted event"
+            },
+            {
+              "id": "b",
+              "text": "The event only if it has a matching key"
+            },
+            {
+              "id": "c",
+              "text": "It does not see the aborted event"
+            }
+          ],
+          "correctAnswer": "c",
+          "explanation": "A read_committed consumer only exposes committed transactional records and does not expose aborted output records."
+        },
+        {
+          "id": "q2",
+          "question": "Does Kafka exactly-once automatically cover a MySQL update?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Yes, always"
+            },
+            {
+              "id": "b",
+              "text": "No, they have separate transaction boundaries"
+            },
+            {
+              "id": "c",
+              "text": "Only if the topic has three partitions"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "Kafka transactions do not automatically coordinate MySQL transactions. An Outbox or Inbox pattern can help manage reliable database integration."
+        },
+        {
+          "id": "q3",
+          "question": "What does transactional.id help Kafka manage?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Database connections"
+            },
+            {
+              "id": "b",
+              "text": "Transactional producer identity and fencing"
+            },
+            {
+              "id": "c",
+              "text": "Consumer group names"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "The transactional ID identifies a transactional producer and supports producer fencing so stale producer instances cannot continue using the same transactional identity."
+        },
+        {
+          "id": "q4",
+          "question": "Which pattern is appropriate for saving a database change and its event reliably?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Transactional Outbox"
+            },
+            {
+              "id": "b",
+              "text": "Increasing partitions"
+            },
+            {
+              "id": "c",
+              "text": "Disabling consumer commits"
+            }
+          ],
+          "correctAnswer": "a",
+          "explanation": "The Transactional Outbox stores the business change and event record in the same database transaction."
+        }
+      ]
+    },
+    {
+      "id": "key-takeaways",
+      "title": "10. What you should remember from Part 6",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            "At-most-once can lose processing; at-least-once can duplicate processing.",
+            "Kafka transactions atomically publish Kafka records and commit consumed offsets.",
+            "read_committed hides aborted transactional output.",
+            "transactional.id supports transactional producer identity and fencing.",
+            "Kafka exactly-once does not automatically cover MySQL or external APIs.",
+            "Outbox and Inbox patterns are still important in database-backed microservices."
+          ]
+        }
+      ]
+    }
+  ],
+  "nextLesson": {
+    "part": 7,
+    "title": "Schema Registry, Avro and Event Evolution",
+    "description": "Learn how to evolve Kafka event schemas without breaking existing consumers.",
+    "introduction": "So far, we've used JSON events. Imagine your Order Service publishes an event with orderId and amount. Six months later, you change the field amount to totalAmount and add currency and paymentMethod. What happens to older consumers that still expect amount? This is a real microservices compatibility problem.",
+    "example": {
+      "before": {
+        "orderId": 501,
+        "amount": 75000
+      },
+      "after": {
+        "orderId": 501,
+        "totalAmount": 75000,
+        "currency": "INR",
+        "paymentMethod": "UPI"
+      }
+    },
+    "topics": [
+      "Why JSON alone can become difficult to manage",
+      "Apache Avro",
+      "Schema Registry",
+      "Backward, forward and full compatibility",
+      "Spring Boot integration",
+      "How to evolve event schemas without breaking existing consumers"
+    ]
+  }
+}

@@ -1,0 +1,772 @@
+{
+  "id": "kafka-part-7",
+  "title": "Kafka with Spring Boot — Part 7",
+  "part": 7,
+  "category": "Kafka with Spring Boot",
+  "subtitle": "Schema Registry, Apache Avro and Event Evolution",
+  "description": "Learn how to manage Kafka event contracts using Schema Registry and Apache Avro, understand schema compatibility, and implement Avro serialization and deserialization in Spring Boot.",
+  "sections": [
+    {
+      "id": "introduction",
+      "title": "Introduction",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Until now, we've been publishing Kafka events using JSON."
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"eventId\": \"E123\",\n  \"orderId\": 501,\n  \"customerId\": \"CUS-101\",\n  \"productId\": \"P101\",\n  \"quantity\": 2,\n  \"amount\": 75000\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This works perfectly well for a small application. But imagine your e-commerce platform grows to 20 microservices. Every service consumes different events, and different teams maintain those services. Now your Order Service changes the event structure. What happens to the other 19 services? That's the problem we'll solve today."
+        }
+      ]
+    },
+    {
+      "id": "json-event-problem",
+      "title": "1. The problem with JSON events",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Suppose your original event is:"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"orderId\": 501,\n  \"amount\": 75000\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Your Inventory Service expects:"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "content": "public class OrderCreatedEvent {\n\n    private Long orderId;\n\n    private BigDecimal amount;\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Now the Order Service team changes the event:"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"orderId\": 501,\n  \"totalAmount\": 75000\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "But Inventory Service still expects amount. It may deserialize the JSON successfully, but the amount property could become null because the new field name doesn't match. Or deserialization might fail if the schema has changed incompatibly."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Consumer compatibility problem",
+          "content": "The problem isn't that JSON is bad. The problem is that JSON doesn't enforce a shared event contract by itself. We need a way to manage event schemas."
+        }
+      ]
+    },
+    {
+      "id": "what-is-schema",
+      "title": "2. What is a schema?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "A schema defines the structure of data."
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"type\": \"record\",\n  \"name\": \"OrderCreatedEvent\",\n  \"fields\": [\n    {\n      \"name\": \"orderId\",\n      \"type\": \"long\"\n    },\n    {\n      \"name\": \"amount\",\n      \"type\": \"double\"\n    }\n  ]\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This schema describes an event containing orderId as a long and amount as a double."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Schema as a contract",
+          "content": "Think of a schema as a contract between the producer and consumer. The producer must publish data compatible with the contract, and the consumer must understand the contract."
+        }
+      ]
+    },
+    {
+      "id": "apache-avro",
+      "title": "3. What is Apache Avro?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Apache Avro is a data serialization system commonly used with Kafka. It defines a schema and serializes data according to that schema. Instead of sending an ordinary JSON string, your producer serializes the event into Avro binary format."
+        },
+        {
+          "type": "heading",
+          "content": "JSON serialization"
+        },
+        {
+          "type": "paragraph",
+          "content": "Readable representation:"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"orderId\": 501,\n  \"quantity\": 2\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Avro serialization"
+        },
+        {
+          "type": "paragraph",
+          "content": "Binary representation. The following bytes are illustrative only, not an actual encoding of the JSON above."
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "01\nF5\n03\n02\nA8\n..."
+        },
+        {
+          "type": "heading",
+          "content": "Why use Avro?"
+        },
+        {
+          "type": "list",
+          "items": [
+            "It uses a defined schema.",
+            "It supports schema evolution.",
+            "It can reduce message size compared with verbose JSON.",
+            "It supports generated Java classes.",
+            "It works well with Kafka's Schema Registry ecosystem."
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Important correction",
+          "content": "Avro is not automatically better than JSON in every application. JSON is easier to inspect and often perfectly sufficient. Avro becomes particularly useful when you have many producers and consumers that need managed contracts."
+        }
+      ]
+    },
+    {
+      "id": "schema-registry",
+      "title": "4. What is Schema Registry?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Confluent Schema Registry is a service that stores and manages schemas used by Kafka applications."
+        },
+        {
+          "type": "heading",
+          "content": "Example schema versions"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "Subject: orders.created-value\n\nVersion 1:\n  orderId\n  amount\n\nVersion 2:\n  orderId\n  amount\n  currency"
+        },
+        {
+          "type": "paragraph",
+          "content": "Schema Registry stores both versions and checks compatibility according to your configured policy."
+        },
+        {
+          "type": "heading",
+          "content": "Schema Registry architecture"
+        },
+        {
+          "type": "diagram",
+          "content": "Order Service (Avro producer) -> Kafka (Avro-serialized events) -> Inventory Service (Avro consumer)\n\nOrder Service -> Schema Registry: schema lookup / registration\nInventory Service -> Schema Registry: schema lookup\n\nSchema Registry: stores schemas and compatibility rules"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Important distinction",
+          "content": "The Registry doesn't store your business messages. Kafka stores the messages; Schema Registry manages the schemas needed to interpret them."
+        },
+        {
+          "type": "paragraph",
+          "content": "In the common Confluent wire format, an Avro Kafka message contains a schema identifier alongside the encoded payload. The consumer uses that identifier to retrieve the appropriate schema."
+        }
+      ]
+    },
+    {
+      "id": "schema-compatibility",
+      "title": "5. Understand schema compatibility",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "This is one of the most important interview topics. There are four common compatibility policies."
+        },
+        {
+          "type": "heading",
+          "content": "A. Backward compatibility"
+        },
+        {
+          "type": "paragraph",
+          "content": "A new consumer can read data written using an older schema."
+        },
+        {
+          "type": "heading",
+          "content": "Old schema"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"type\": \"record\",\n  \"name\": \"Order\",\n  \"fields\": [\n    {\"name\": \"orderId\", \"type\": \"long\"}\n  ]\n}"
+        },
+        {
+          "type": "heading",
+          "content": "New schema"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"type\": \"record\",\n  \"name\": \"Order\",\n  \"fields\": [\n    {\"name\": \"orderId\", \"type\": \"long\"},\n    {\"name\": \"currency\", \"type\": \"string\", \"default\": \"INR\"}\n  ]\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "The new consumer can read old data because the new field has a default."
+        },
+        {
+          "type": "heading",
+          "content": "B. Forward compatibility"
+        },
+        {
+          "type": "paragraph",
+          "content": "An old consumer can read data written using the newer schema. This generally requires the old consumer to be able to ignore fields it doesn't understand, while newer fields must have suitable defaults in the older reader schema."
+        },
+        {
+          "type": "heading",
+          "content": "C. Full compatibility"
+        },
+        {
+          "type": "paragraph",
+          "content": "Both backward and forward compatibility are supported."
+        },
+        {
+          "type": "heading",
+          "content": "D. No compatibility"
+        },
+        {
+          "type": "paragraph",
+          "content": "Changes are allowed without enforcing compatibility. This is risky when multiple services depend on the same topic."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Policy",
+            "Meaning"
+          ],
+          "rows": [
+            ["BACKWARD", "New reader can read old data"],
+            ["FORWARD", "Old reader can read new data"],
+            ["FULL", "Both directions"],
+            ["NONE", "No compatibility check"]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Transitive compatibility"
+        },
+        {
+          "type": "list",
+          "items": [
+            "BACKWARD_TRANSITIVE",
+            "FORWARD_TRANSITIVE",
+            "FULL_TRANSITIVE"
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "The difference is important: non-transitive compatibility normally checks against the latest registered schema, whereas transitive compatibility checks against all previous versions."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Interview point",
+          "content": "Adding a new required field without a default is often an incompatible change for older data. Adding an optional field with a default is usually safer."
+        }
+      ]
+    },
+    {
+      "id": "avro-spring-boot",
+      "title": "6. Implement Avro in Spring Boot",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's create an Avro event for our e-commerce application. We'll use Maven and a compatible Confluent Schema Registry client."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Version note",
+          "content": "For this example, the following dependency versions are illustrative. In an actual project, use a compatible Confluent release and your Spring Boot dependency management."
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Add dependencies"
+        },
+        {
+          "type": "paragraph",
+          "content": "In pom.xml:"
+        },
+        {
+          "type": "code",
+          "language": "xml",
+          "filename": "pom.xml",
+          "content": "<properties>\n    <java.version>21</java.version>\n    <confluent.version>7.9.0</confluent.version>\n</properties>\n\n<repositories>\n    <repository>\n        <id>confluent</id>\n        <url>https://packages.confluent.io/maven/</url>\n    </repository>\n</repositories>\n\n<dependencies>\n    <dependency>\n        <groupId>org.apache.avro</groupId>\n        <artifactId>avro</artifactId>\n        <version>1.12.0</version>\n    </dependency>\n\n    <dependency>\n        <groupId>io.confluent</groupId>\n        <artifactId>kafka-avro-serializer</artifactId>\n        <version>${confluent.version}</version>\n    </dependency>\n</dependencies>"
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Create the Avro schema"
+        },
+        {
+          "type": "paragraph",
+          "content": "Create this file:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "src/main/avro/OrderCreatedEvent.avsc"
+        },
+        {
+          "type": "paragraph",
+          "content": "Schema:"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "filename": "OrderCreatedEvent.avsc",
+          "content": "{\n  \"type\": \"record\",\n  \"namespace\": \"com.zee.events\",\n  \"name\": \"OrderCreatedEvent\",\n  \"fields\": [\n    {\n      \"name\": \"eventId\",\n      \"type\": \"string\"\n    },\n    {\n      \"name\": \"orderId\",\n      \"type\": \"long\"\n    },\n    {\n      \"name\": \"customerId\",\n      \"type\": \"string\"\n    },\n    {\n      \"name\": \"productId\",\n      \"type\": \"string\"\n    },\n    {\n      \"name\": \"quantity\",\n      \"type\": \"int\"\n    },\n    {\n      \"name\": \"amount\",\n      \"type\": \"double\"\n    }\n  ]\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "A schema file is not automatically converted into a Java class simply because you added the Avro dependency. We need Avro's Maven code-generation plugin."
+        },
+        {
+          "type": "heading",
+          "content": "Step 3: Configure the Avro Maven plugin"
+        },
+        {
+          "type": "paragraph",
+          "content": "Add this under build in pom.xml:"
+        },
+        {
+          "type": "code",
+          "language": "xml",
+          "filename": "pom.xml",
+          "content": "<build>\n    <plugins>\n        <plugin>\n            <groupId>org.apache.avro</groupId>\n            <artifactId>avro-maven-plugin</artifactId>\n            <version>1.12.0</version>\n\n            <executions>\n                <execution>\n                    <phase>generate-sources</phase>\n                    <goals>\n                        <goal>schema</goal>\n                    </goals>\n                </execution>\n            </executions>\n        </plugin>\n    </plugins>\n</build>"
+        },
+        {
+          "type": "paragraph",
+          "content": "Run:"
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "content": "mvn clean compile"
+        },
+        {
+          "type": "paragraph",
+          "content": "Avro generates a Java class from the schema, typically under:"
+        },
+        {
+          "type": "code",
+          "language": "text",
+          "content": "target/generated-sources/avro/"
+        },
+        {
+          "type": "paragraph",
+          "content": "You'll get a generated OrderCreatedEvent class. Don't manually edit generated classes. Modify the .avsc schema instead."
+        },
+        {
+          "type": "heading",
+          "content": "Step 4: Configure the producer"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.bootstrap-servers=localhost:9092\n\nspring.kafka.producer.key-serializer=org.apache.kafka.common.serialization.StringSerializer\n\nspring.kafka.producer.value-serializer=io.confluent.kafka.serializers.KafkaAvroSerializer\n\nspring.kafka.producer.properties.schema.registry.url=http://localhost:8081"
+        },
+        {
+          "type": "paragraph",
+          "content": "Notice that Kafka and Schema Registry use different ports in this example:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Kafka: 9092",
+            "Schema Registry: 8081"
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "These are separate services."
+        },
+        {
+          "type": "heading",
+          "content": "Step 5: Publish the Avro event"
+        },
+        {
+          "type": "paragraph",
+          "content": "Your generated Java class can be used as the event object."
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OrderProducer.java",
+          "content": "@Service\npublic class OrderProducer {\n\n    private final KafkaTemplate<String, OrderCreatedEvent>\n            kafkaTemplate;\n\n    public OrderProducer(\n            KafkaTemplate<String, OrderCreatedEvent> kafkaTemplate) {\n\n        this.kafkaTemplate = kafkaTemplate;\n    }\n\n    public void publishOrder(Order order) {\n\n        OrderCreatedEvent event =\n            OrderCreatedEvent.newBuilder()\n                .setEventId(UUID.randomUUID().toString())\n                .setOrderId(order.getId())\n                .setCustomerId(order.getCustomerId())\n                .setProductId(order.getProductId())\n                .setQuantity(order.getQuantity())\n                .setAmount(order.getAmount().doubleValue())\n                .build();\n\n        kafkaTemplate.send(\n            \"orders.created\",\n            order.getId().toString(),\n            event\n        );\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "The Avro serializer serializes the event and registers or retrieves its schema."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Financial-data warning",
+          "content": "Using double for money is not a good production design because floating-point values can introduce precision errors. A production Avro schema should represent money using an agreed decimal representation, such as Avro's decimal logical type backed by bytes or a carefully defined integer minor-unit amount."
+        },
+        {
+          "type": "heading",
+          "content": "Step 6: Configure the consumer"
+        },
+        {
+          "type": "code",
+          "language": "properties",
+          "filename": "application.properties",
+          "content": "spring.kafka.bootstrap-servers=localhost:9092\n\nspring.kafka.consumer.group-id=inventory-group\n\nspring.kafka.consumer.key-deserializer=org.apache.kafka.common.serialization.StringDeserializer\n\nspring.kafka.consumer.value-deserializer=io.confluent.kafka.serializers.KafkaAvroDeserializer\n\nspring.kafka.consumer.properties.schema.registry.url=http://localhost:8081\n\nspring.kafka.consumer.properties.specific.avro.reader=true"
+        },
+        {
+          "type": "paragraph",
+          "content": "The property spring.kafka.consumer.properties.specific.avro.reader=true tells the Avro deserializer to use generated specific Java classes instead of generic records."
+        },
+        {
+          "type": "heading",
+          "content": "Step 7: Consume the Avro event"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "InventoryConsumer.java",
+          "content": "@Service\npublic class InventoryConsumer {\n\n    @KafkaListener(\n        topics = \"orders.created\",\n        groupId = \"inventory-group\"\n    )\n    public void consume(OrderCreatedEvent event) {\n\n        System.out.println(\n            \"Order ID: \" + event.getOrderId()\n        );\n\n        System.out.println(\n            \"Product: \" + event.getProductId()\n        );\n\n        System.out.println(\n            \"Quantity: \" + event.getQuantity()\n        );\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Now both producer and consumer share a contract managed through Schema Registry."
+        }
+      ]
+    },
+    {
+      "id": "schema-evolution",
+      "title": "7. What happens when you change the schema?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Suppose we want to add currency."
+        },
+        {
+          "type": "heading",
+          "content": "Old schema"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"name\": \"amount\",\n  \"type\": \"double\"\n}"
+        },
+        {
+          "type": "heading",
+          "content": "New schema"
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"name\": \"amount\",\n  \"type\": \"double\"\n},\n{\n  \"name\": \"currency\",\n  \"type\": \"string\",\n  \"default\": \"INR\"\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "Under a backward-compatible policy, a new consumer can read older records because the new field has a default. This is the safer way to evolve event contracts."
+        },
+        {
+          "type": "heading",
+          "content": "What about renaming a field?"
+        },
+        {
+          "type": "paragraph",
+          "content": "Old field name: amount. New field name: totalAmount. A rename is not automatically safe. One technique is to use Avro aliases on the new field to recognize an old field name when reading older records."
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"name\": \"totalAmount\",\n  \"type\": \"double\",\n  \"aliases\": [\"amount\"]\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "But don't rely on aliases as a reason to rename fields casually. Compatibility depends on the reader/writer schema relationship and the configured policy."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "title": "Production recommendation",
+          "content": "For a large production system, additive changes are usually safer than renaming or removing fields."
+        }
+      ]
+    },
+    {
+      "id": "serialization-comparison",
+      "title": "8. Avro vs JSON vs Protobuf",
+      "blocks": [
+        {
+          "type": "heading",
+          "content": "JSON"
+        },
+        {
+          "type": "paragraph",
+          "content": "Human-readable, simple and widely supported. Good for REST APIs and straightforward event systems."
+        },
+        {
+          "type": "heading",
+          "content": "Avro"
+        },
+        {
+          "type": "paragraph",
+          "content": "Schema-based binary serialization. Common in Kafka ecosystems, especially with Schema Registry."
+        },
+        {
+          "type": "heading",
+          "content": "Protobuf"
+        },
+        {
+          "type": "paragraph",
+          "content": "Efficient schema-based serialization with strong tooling and broad language support."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Feature",
+            "JSON",
+            "Avro",
+            "Protobuf"
+          ],
+          "rows": [
+            [
+              "Human-readable",
+              "Yes",
+              "Schema is readable, payload binary",
+              "Schema is readable, payload binary"
+            ],
+            [
+              "Schema definition",
+              "Optional",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Schema Registry ecosystem",
+              "Supported",
+              "Strong",
+              "Supported"
+            ],
+            [
+              "Binary payload",
+              "No, ordinarily",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Java support",
+              "Excellent",
+              "Excellent",
+              "Excellent"
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "There is no universal winner. Pick based on compatibility requirements, ecosystem, tooling, and team experience."
+        }
+      ]
+    },
+    {
+      "id": "production-considerations",
+      "title": "9. Production considerations",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Before deploying Avro in production, consider:"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Schema Registry availability and authentication.",
+            "Compatibility policy and subject naming strategy.",
+            "Schema evolution and default values.",
+            "Schema ownership and versioning.",
+            "Decimal, timestamp and enum representation.",
+            "Consumer compatibility across deployments.",
+            "Handling unknown or malformed schemas.",
+            "Schema Registry credentials and TLS configuration."
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "title": "Format migration warning",
+          "content": "Changing the topic's message format is a migration. If existing consumers expect JSON, they won't suddenly understand Avro. You need a coordinated migration, separate topic, or another carefully planned compatibility strategy."
+        }
+      ]
+    },
+    {
+      "id": "quiz",
+      "title": "10. Test your understanding",
+      "description": "Part 7 quiz — 4 questions",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "What is the main purpose of Schema Registry?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Store Kafka messages"
+            },
+            {
+              "id": "b",
+              "text": "Manage and validate event schemas"
+            },
+            {
+              "id": "c",
+              "text": "Replace Kafka brokers"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "Schema Registry stores and manages event schemas and checks compatibility according to configured policies. Kafka itself stores the messages."
+        },
+        {
+          "id": "q2",
+          "question": "What does backward compatibility mean?",
+          "options": [
+            {
+              "id": "a",
+              "text": "A new consumer can read data written with an older schema"
+            },
+            {
+              "id": "b",
+              "text": "An old consumer can always read new data"
+            },
+            {
+              "id": "c",
+              "text": "All fields must be deleted"
+            }
+          ],
+          "correctAnswer": "a",
+          "explanation": "Backward compatibility means a newer reader schema can correctly read data written with an older writer schema."
+        },
+        {
+          "id": "q3",
+          "question": "What is the role of Avro's Maven plugin?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Start Kafka"
+            },
+            {
+              "id": "b",
+              "text": "Generate Java classes from Avro schemas"
+            },
+            {
+              "id": "c",
+              "text": "Create MySQL tables"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "The Avro Maven plugin generates Java classes from .avsc schema files during the Maven build."
+        },
+        {
+          "id": "q4",
+          "question": "Why should you avoid using double for financial amounts?",
+          "options": [
+            {
+              "id": "a",
+              "text": "Kafka cannot serialize double"
+            },
+            {
+              "id": "b",
+              "text": "It can introduce floating-point precision errors"
+            },
+            {
+              "id": "c",
+              "text": "Double is not supported by Java"
+            }
+          ],
+          "correctAnswer": "b",
+          "explanation": "Floating-point numbers cannot represent every decimal value exactly. Financial amounts should use an agreed decimal representation or integer minor units."
+        }
+      ],
+      "buttonLabel": "Check answers"
+    },
+    {
+      "id": "course-progress",
+      "title": "11. What we've covered",
+      "blocks": [
+        {
+          "type": "checklist",
+          "items": [
+            {
+              "text": "Kafka fundamentals — producer, consumer, topic and partitions",
+              "completed": true
+            },
+            {
+              "text": "Spring Boot microservices integration",
+              "completed": true
+            },
+            {
+              "text": "Kafka system design and consumer groups",
+              "completed": true
+            },
+            {
+              "text": "Retries, DLT and idempotency",
+              "completed": true
+            },
+            {
+              "text": "Transactional Outbox and Inbox",
+              "completed": true
+            },
+            {
+              "text": "Kafka transactions and exactly-once",
+              "completed": true
+            },
+            {
+              "text": "Schema Registry, Avro and schema evolution",
+              "completed": true
+            },
+            {
+              "text": "Kafka monitoring, performance and production deployment",
+              "completed": false
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "nextLesson": {
+    "id": "kafka-part-8",
+    "part": 8,
+    "title": "Kafka Performance, Monitoring and Production Deployment",
+    "subtitle": "Prepare Kafka applications for real-world production environments",
+    "description": "Next, we'll cover the things a Java developer needs to understand before working on a real Kafka project.",
+    "topics": [
+      "How to choose partition counts.",
+      "Producer batching, compression and throughput.",
+      "Consumer concurrency and lag.",
+      "How to monitor Kafka using JMX and Prometheus.",
+      "Kafka UI and practical debugging.",
+      "Docker-based Kafka cluster setup.",
+      "Broker replication and fault tolerance.",
+      "Kafka security: SASL, SSL and ACLs.",
+      "Common production failures and troubleshooting."
+    ],
+    "outcome": "We'll also build a production-oriented checklist for your Spring Boot microservices."
+  }
+}

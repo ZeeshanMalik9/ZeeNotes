@@ -1,0 +1,676 @@
+{
+  "id": "kafka-part-3",
+  "title": "Part 3 — Kafka System Design: How Kafka works in real production systems",
+  "category": "Kafka with Spring Boot",
+  "part": 3,
+  "description": "Learn Kafka's distributed architecture, partitions, consumer groups, offsets, delivery semantics, replication, rebalancing, and production system design.",
+  "content": [
+    {
+      "type": "markdown",
+      "value": "# Part 3 — Kafka System Design: How Kafka works in real production systems\n\nNow we're moving into the part that separates someone who knows how to use Kafka from someone who can design a backend system using Kafka.\n\nIn Part 1, you learned `KafkaTemplate` and `@KafkaListener`.\n\nIn Part 2, you built an event-driven e-commerce workflow with separate Spring Boot services.\n\nNow we'll answer questions like:\n\n- How does Kafka process millions of messages?\n- What happens when one Kafka broker crashes?\n- How do we run 10 consumer instances?\n- How do we guarantee that events for one order are processed in sequence?\n- What happens when a consumer crashes halfway through processing?\n- How do we avoid losing messages?\n- What does exactly-once processing actually mean?\n\nWe'll learn the architecture first, then implement the important concepts in Java."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "1. First, understand Kafka's distributed architecture"
+    },
+    {
+      "type": "markdown",
+      "value": "So far, we've used one Kafka broker running in Docker.\n\nThat's fine for learning, but production Kafka normally runs as a cluster.\n\nA Kafka cluster consists of multiple brokers.\n\nImagine a company has an e-commerce platform processing 100,000 orders per hour.\n\nOne broker is not ideal for the required availability and throughput.\n\nInstead, imagine this cluster:"
+    },
+    {
+      "type": "diagram",
+      "title": "Kafka Cluster",
+      "description": "Three independent broker processes",
+      "nodes": [
+        {
+          "title": "Broker 1",
+          "items": ["Leader P0", "Replica P1"]
+        },
+        {
+          "title": "Broker 2",
+          "items": ["Replica P0", "Leader P1"]
+        },
+        {
+          "title": "Broker 3",
+          "items": ["Replica P0", "Replica P1"]
+        }
+      ],
+      "note": "Illustrative placement, not a complete partition assignment."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "What exactly is a broker?"
+    },
+    {
+      "type": "markdown",
+      "value": "A broker is an individual Kafka server.\n\nIt is responsible for:\n\n- Accepting records from producers.\n- Storing records on disk.\n- Serving records to consumers.\n- Managing partitions and replicas.\n- Participating in cluster coordination.\n\nA Kafka cluster is simply a group of these brokers working together.\n\n**Important:** A topic is not a broker. A topic is a logical stream of records distributed across partitions, which can be hosted by different brokers."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "2. Partitions — the most important Kafka scaling concept"
+    },
+    {
+      "type": "markdown",
+      "value": "Let's take our existing topic:\n\n`orders.created`\n\nIn Part 2, we configured:"
+    },
+    {
+      "type": "code",
+      "language": "java",
+      "filename": "KafkaConfig.java",
+      "value": "@Bean\npublic NewTopic orderCreatedTopic() {\n    return TopicBuilder.name(\"orders.created\")\n            .partitions(3)\n            .replicas(1)\n            .build();\n}"
+    },
+    {
+      "type": "markdown",
+      "value": "This created a topic with three partitions.\n\nBut why do we need partitions?\n\nImagine Kafka stores every message in one single partition."
+    },
+    {
+      "type": "code",
+      "language": "text",
+      "value": "orders.created\n\nPartition 0\n\nOrder 1\nOrder 2\nOrder 3\nOrder 4\nOrder 5\nOrder 6"
+    },
+    {
+      "type": "markdown",
+      "value": "One partition has a single ordered sequence of records.\n\nIf we have one consumer processing that partition, it processes records sequentially in partition order.\n\nNow imagine 100,000 orders arrive.\n\nOne consumer may not be able to process them fast enough.\n\nWe need parallel processing.\n\n### How partitions solve this\n\nInstead of one partition, we create three:"
+    },
+    {
+      "type": "diagram",
+      "title": "Topic: orders.created",
+      "columns": [
+        {
+          "title": "Partition 0",
+          "items": ["O1", "O4", "O7", "O10"]
+        },
+        {
+          "title": "Partition 1",
+          "items": ["O2", "O5", "O8", "O11"]
+        },
+        {
+          "title": "Partition 2",
+          "items": ["O3", "O6", "O9", "O12"]
+        }
+      ],
+      "note": "Illustrative distribution. Actual placement depends on partitioning and record keys."
+    },
+    {
+      "type": "markdown",
+      "value": "Now multiple consumers can process different partitions simultaneously.\n\nThis is the foundation of Kafka's horizontal scalability.\n\n### A very important rule\n\nKafka guarantees ordering within a partition, not across all partitions of a topic.\n\nFor example:\n\n```text\nPartition 0: O1 → O4 → O7\nPartition 1: O2 → O5 → O8\nPartition 2: O3 → O6 → O9\n```\n\nThere is no guaranteed global processing order such as O1, O2, O3, O4 across all partitions.\n\nThis matters enormously in financial transactions, order processing, and payment systems."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "3. Message keys — how Kafka chooses a partition"
+    },
+    {
+      "type": "markdown",
+      "value": "Remember this code from Part 2?\n\nThe second argument is the message key.\n\nThis is not just an optional parameter. It can determine where your message gets stored.\n\nBy default, Kafka's keyed partitioning strategy hashes the key to select a partition.\n\nConceptually:\n\n`partition = hash(key) % numberOfPartitions`\n\nThe actual Kafka implementation uses its own partitioner logic and details, but this formula gives you the right mental model."
+    },
+    {
+      "type": "code",
+      "language": "java",
+      "value": "kafkaTemplate.send(\n    \"orders.created\",\n    event.orderId().toString(),\n    event\n);"
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "Example"
+    },
+    {
+      "type": "table",
+      "headers": ["Order key", "Selected partition"],
+      "rows": [
+        ["ORD-101", "Partition 1"],
+        ["ORD-102", "Partition 0"],
+        ["ORD-103", "Partition 2"],
+        ["ORD-101", "Partition 1"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "The same key normally maps to the same partition as long as the partitioning configuration remains compatible.\n\nWhy is this useful?\n\nSuppose we have three events for one order:\n\n```text\nORD-101 → OrderCreated\nORD-101 → PaymentCompleted\nORD-101 → OrderShipped\n```\n\nAll three use `ORD-101` as the key.\n\nThey are routed to the same partition, allowing their relative order to be preserved when produced and processed in order."
+    },
+    {
+      "type": "code",
+      "language": "java",
+      "value": "public void publishEvent(OrderCreatedEvent event) {\n\n    String key = event.orderId().toString();\n\n    kafkaTemplate.send(\n        \"orders.created\",\n        key,\n        event\n    );\n}"
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "Which key should you choose?"
+    },
+    {
+      "type": "table",
+      "headers": ["Use case", "Suggested key"],
+      "rows": [
+        ["Order processing", "orderId"],
+        ["Bank account transactions", "accountId"],
+        ["User activity", "userId"],
+        ["Product inventory", "productId"],
+        ["Customer events", "customerId"]
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "value": "Engineering trade-off: if one key is extremely popular, all its messages go to one partition. This creates a hot partition. Adding more partitions doesn't spread one key's records across them."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "4. Consumer groups — how we scale Spring Boot applications"
+    },
+    {
+      "type": "markdown",
+      "value": "Now let's revisit our inventory service.\n\nSuppose the application is receiving 50,000 order events per minute.\n\nOne instance may not be sufficient.\n\nWe can start multiple instances of the same Spring Boot application.\n\nAll three instances use the same group ID:\n\n`spring.kafka.consumer.group-id=inventory-group`\n\nKafka assigns partitions among them."
+    },
+    {
+      "type": "diagram",
+      "title": "Consumer group: inventory-group",
+      "nodes": [
+        {
+          "title": "Instance 1",
+          "items": ["Partition 0"]
+        },
+        {
+          "title": "Instance 2",
+          "items": ["Partition 1"]
+        },
+        {
+          "title": "Instance 3",
+          "items": ["Partition 2"]
+        }
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "Each partition is assigned to at most one active consumer in this group at a time.\n\n### What if we start five instances?\n\nWe still have only three partitions."
+    },
+    {
+      "type": "table",
+      "headers": ["Instance", "Assignment"],
+      "rows": [
+        ["Instance 1", "Partition 0"],
+        ["Instance 2", "Partition 1"],
+        ["Instance 3", "Partition 2"],
+        ["Instance 4", "Idle"],
+        ["Instance 5", "Idle"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "**Adding consumers beyond the number of partitions does not increase parallelism for that consumer group on that topic.**\n\nIf you need more parallelism, you may need more partitions, but partition increases should be planned carefully because they can change key-to-partition mappings.\n\n### Different groups work independently\n\nNotification service uses:\n\n`spring.kafka.consumer.group-id=notification-group`\n\nIt also consumes `orders.created`.\n\nIts group receives the entire event stream independently of `inventory-group`.\n\nThis is how Kafka supports multiple independent business applications consuming the same events."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "5. Consumer offsets — how Kafka remembers what was processed"
+    },
+    {
+      "type": "markdown",
+      "value": "An offset is a position within a partition.\n\nImagine Inventory Service receives these records:"
+    },
+    {
+      "type": "code",
+      "language": "text",
+      "value": "Partition 0\n\nOffset 0 → OrderCreated (ORD-101)\nOffset 1 → OrderCreated (ORD-102)\nOffset 2 → OrderCreated (ORD-103)\nOffset 3 → OrderCreated (ORD-104)\nOffset 4 → OrderCreated (ORD-105)"
+    },
+    {
+      "type": "diagram",
+      "title": "Partition 0 — Inventory consumer",
+      "nodes": [
+        {
+          "title": "Offset 0",
+          "description": "ORD-101 — Processed"
+        },
+        {
+          "title": "Offset 1",
+          "description": "ORD-102 — Processed"
+        },
+        {
+          "title": "Offset 2",
+          "description": "ORD-103 — Processed"
+        },
+        {
+          "title": "Offset 3",
+          "description": "ORD-104 — Next"
+        },
+        {
+          "title": "Offset 4",
+          "description": "ORD-105 — Pending"
+        }
+      ],
+      "note": "Illustrative consumer position: next record to process is offset 3."
+    },
+    {
+      "type": "markdown",
+      "value": "### Where does Kafka store offsets?\n\nConsumer group offsets are stored internally in a Kafka topic:\n\n`__consumer_offsets`\n\nFor example:\n\n```text\nGroup: inventory-group\n\nTopic: orders.created\nPartition: 0\nCommitted offset: 3\n```\n\nThis means the next record to read from that position is offset 3, assuming normal committed-offset processing.\n\n**Kafka doesn't normally delete a message just because one consumer has read it.**\n\nThe record remains according to the topic's retention policy. Other consumer groups can still read it, and a group can potentially replay it by resetting its offsets."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "6. Automatic vs manual offset commits"
+    },
+    {
+      "type": "markdown",
+      "value": "Consider our consumer:"
+    },
+    {
+      "type": "code",
+      "language": "java",
+      "value": "@KafkaListener(\n    topics = \"orders.created\",\n    groupId = \"inventory-group\"\n)\npublic void consumeOrder(OrderCreatedEvent event) {\n\n    inventoryService.reserveStock(\n        event.productId(),\n        event.quantity()\n    );\n}"
+    },
+    {
+      "type": "markdown",
+      "value": "Suppose this happens:\n\n1. Kafka delivers an event.\n2. Inventory service receives it.\n3. Inventory service updates MySQL.\n4. The consumer crashes before its offset is committed.\n\nWhen the consumer restarts, Kafka may deliver the same record again.\n\nNow stock could be deducted twice.\n\nThis is why we must understand offset acknowledgment."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "Automatic acknowledgment"
+    },
+    {
+      "type": "markdown",
+      "value": "Kafka consumers can commit offsets automatically based on configuration.\n\nHowever, automatic commits can create dangerous timing windows if offsets are committed before business processing is safely completed."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "Manual acknowledgment"
+    },
+    {
+      "type": "markdown",
+      "value": "Spring Kafka allows you to control acknowledgment."
+    },
+    {
+      "type": "code",
+      "language": "java",
+      "value": "@KafkaListener(\n    topics = \"orders.created\",\n    groupId = \"inventory-group\"\n)\npublic void consumeOrder(\n        OrderCreatedEvent event,\n        Acknowledgment acknowledgment) {\n\n    inventoryService.reserveStock(\n        event.productId(),\n        event.quantity()\n    );\n\n    acknowledgment.acknowledge();\n}"
+    },
+    {
+      "type": "code",
+      "language": "properties",
+      "filename": "application.properties",
+      "value": "spring.kafka.consumer.enable-auto-commit=false\nspring.kafka.listener.ack-mode=manual"
+    },
+    {
+      "type": "markdown",
+      "value": "What happens now?\n\n1. Consumer receives the event.\n2. Business logic executes.\n3. Database operation succeeds.\n4. Consumer acknowledges the record.\n5. Spring Kafka commits the corresponding offset according to the configured acknowledgment mode.\n\nIf processing fails before acknowledgment, the record can be redelivered, depending on the error handler and recovery configuration.\n\n**Important:** manual acknowledgment alone does not guarantee exactly-once business processing. There is still a gap between committing a database transaction and committing a Kafka offset.\n\nWe'll solve duplicate business operations using idempotency and discuss stronger transaction patterns later."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "7. Kafka delivery semantics — at-most-once, at-least-once and exactly-once"
+    },
+    {
+      "type": "markdown",
+      "value": "This is a very common interview topic.\n\nLet's use our order application to understand all three."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "A. At-most-once delivery"
+    },
+    {
+      "type": "markdown",
+      "value": "The record is processed zero or one time.\n\nYou commit the offset before completing the business operation."
+    },
+    {
+      "type": "diagram",
+      "nodes": [
+        {
+          "title": "Receive event"
+        },
+        {
+          "title": "Commit offset"
+        },
+        {
+          "title": "Update inventory"
+        }
+      ],
+      "note": "Suppose the application crashes after committing the offset but before updating inventory. The record won't normally be redelivered to that group. Result: the inventory update is lost."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "value": "At-most-once delivery has a higher message-loss risk."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "B. At-least-once delivery"
+    },
+    {
+      "type": "markdown",
+      "value": "The record is delivered one or more times until successful processing is acknowledged or recovered.\n\nSuppose:\n\n1. Inventory update succeeds.\n2. Application crashes before offset commit.\n3. Kafka delivers the same event again.\n4. Inventory gets updated a second time.\n\nResult: duplicate processing is possible."
+    },
+    {
+      "type": "callout",
+      "variant": "success",
+      "value": "At-least-once delivery combined with idempotent business processing is a very common and practical production design."
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "value": "C. Exactly-once semantics"
+    },
+    {
+      "type": "markdown",
+      "value": "This is the most misunderstood concept.\n\nPeople often say: \"Kafka guarantees exactly-once, so my service will never process a duplicate.\"\n\nThat's incorrect.\n\nKafka's exactly-once capabilities primarily help with transactional processing within Kafka: consuming records, producing new records, and committing offsets as part of a Kafka transaction.\n\nThey do not automatically make an external MySQL transaction exactly once.\n\nFor external databases, you need appropriate coordination, idempotency, or patterns such as the transactional outbox/inbox."
+    },
+    {
+      "type": "table",
+      "headers": ["Delivery type", "Duplicate risk", "Message loss risk"],
+      "rows": [
+        ["At-most-once", "Lower", "Higher"],
+        ["At-least-once", "Possible", "Lower, with correct retry/recovery"],
+        ["Exactly-once Kafka processing", "Avoids duplicate committed Kafka transactional results", "Within its defined Kafka transaction scope"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "**My recommendation:** for normal Spring Boot microservices, learn at-least-once processing and idempotency thoroughly before trying to implement Kafka transactions."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "8. Replication — what happens when a broker crashes?"
+    },
+    {
+      "type": "markdown",
+      "value": "Suppose we have three brokers and topic `orders.created` has three partitions with replication factor 3.\n\nKafka keeps copies of each partition on different brokers."
+    },
+    {
+      "type": "table",
+      "headers": ["Partition", "Broker 1", "Broker 2", "Broker 3"],
+      "rows": [
+        ["P0", "Leader", "Follower", "Follower"],
+        ["P1", "Follower", "Leader", "Follower"],
+        ["P2", "Follower", "Follower", "Leader"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "### What is a leader replica?\n\nThe leader is the replica that normally handles reads and writes for a partition.\n\nFollowers replicate the leader's records.\n\nSuppose Broker 1 crashes.\n\nPartition 0 loses its current leader.\n\nKafka can elect an eligible replica as the new leader, provided the cluster has a suitable in-sync replica available.\n\n### What is ISR?\n\nISR means In-Sync Replicas.\n\nThese are replicas that are sufficiently caught up with the leader according to Kafka's replication rules.\n\nISR is important because Kafka uses it in deciding whether a replica is eligible for certain leadership and acknowledgment operations."
+    },
+    {
+      "type": "code",
+      "language": "properties",
+      "value": "spring.kafka.producer.acks=all\nspring.kafka.producer.properties.enable.idempotence=true"
+    },
+    {
+      "type": "code",
+      "language": "properties",
+      "value": "min.insync.replicas=2"
+    },
+    {
+      "type": "markdown",
+      "value": "What do these settings mean?\n\n- `acks=all`: the producer waits for acknowledgment from the leader and the required in-sync replicas.\n- `enable.idempotence=true`: protects against duplicate log entries caused by certain producer retries.\n- `min.insync.replicas=2`: requires at least two in-sync replicas for writes when using `acks=all`.\n\nIf only one in-sync replica remains, writes with these settings fail rather than accepting writes with insufficient replication.\n\nThat's an intentional availability-versus-durability trade-off.\n\n**Remember:** replication factor 3 does not mean Kafka can always tolerate any two broker failures. The actual guarantees depend on ISR, acknowledgment settings, placement, and failure conditions."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "9. Consumer rebalancing — what happens when instances join or leave?"
+    },
+    {
+      "type": "markdown",
+      "value": "Imagine you have three inventory instances:\n\n```text\ninventory-group\n\nInstance 1 → Partition 0\nInstance 2 → Partition 1\nInstance 3 → Partition 2\n```\n\nNow Instance 2 crashes.\n\nKafka needs to redistribute its partitions."
+    },
+    {
+      "type": "diagram",
+      "title": "Before failure",
+      "nodes": [
+        {
+          "title": "Instance 1",
+          "items": ["P0"]
+        },
+        {
+          "title": "Instance 2",
+          "items": ["P1"]
+        },
+        {
+          "title": "Instance 3",
+          "items": ["P2"]
+        }
+      ]
+    },
+    {
+      "type": "diagram",
+      "title": "After rebalance",
+      "nodes": [
+        {
+          "title": "Instance 1",
+          "items": ["P0", "P1"]
+        },
+        {
+          "title": "Instance 3",
+          "items": ["P2"]
+        }
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "Kafka performs a process called **consumer group rebalancing**.\n\nA rebalance occurs when:\n\n- A new consumer joins the group.\n- A consumer leaves the group.\n- A consumer crashes or stops sending heartbeats.\n- The subscribed topic's partition count changes.\n- Consumer group membership or subscription changes.\n\nDuring a rebalance, partition ownership changes.\n\nThis can temporarily interrupt processing.\n\n### Why is rebalancing important?\n\nImagine a payment service.\n\nA consumer is processing a payment event, and suddenly a rebalance happens.\n\nThe processing operation may already have succeeded, but the offset may not have been committed.\n\nThe new owner may receive the same record.\n\nThis is another reason idempotency is essential.\n\n### How do we improve rebalancing?\n\nKafka supports different assignment strategies and consumer group protocols.\n\nSome options include:\n\n- Range assignor.\n- Round-robin assignor.\n- Cooperative sticky assignor.\n- Newer consumer group protocols with incremental assignment.\n\nFor a beginner, understand the main principle first: rebalancing redistributes partitions, and your application must tolerate processing interruptions and redeliveries."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "10. Production Spring Boot Kafka configuration"
+    },
+    {
+      "type": "markdown",
+      "value": "Let's connect everything we've learned to the configuration of a real Spring Boot producer.\n\nFor the order service, consider:"
+    },
+    {
+      "type": "code",
+      "language": "properties",
+      "filename": "application.properties",
+      "value": "# Kafka cluster\nspring.kafka.bootstrap-servers=${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}\n\n# Producer serialization\nspring.kafka.producer.key-serializer=org.apache.kafka.common.serialization.StringSerializer\nspring.kafka.producer.value-serializer=org.springframework.kafka.support.serializer.JsonSerializer\n\n# Reliability\nspring.kafka.producer.acks=all\nspring.kafka.producer.properties.enable.idempotence=true\n\n# Retry configuration\nspring.kafka.producer.retries=10\nspring.kafka.producer.properties.delivery.timeout.ms=120000\nspring.kafka.producer.properties.request.timeout.ms=30000"
+    },
+    {
+      "type": "table",
+      "headers": ["Property", "Why it matters"],
+      "rows": [
+        ["acks=all", "Waits for the required replica acknowledgments"],
+        ["enable.idempotence=true", "Prevents duplicate log entries from producer retries within its supported scope"],
+        ["retries=10", "Allows the producer to retry eligible failures"],
+        ["delivery.timeout.ms", "Bounds the overall time allowed for delivery attempts"],
+        ["request.timeout.ms", "Controls the request acknowledgment timeout"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "One correction to a common beginner assumption: setting retries to 10 does not mean every failed business operation will automatically be retried successfully. Some failures are permanent, and the producer's delivery timeout still matters.\n\nAlso, Kafka producer idempotence is not the same as application-level idempotency.\n\nIf your REST API creates two separate order requests, producer idempotence won't magically recognize them as the same business order."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "11. Real production system design example — payment processing"
+    },
+    {
+      "type": "markdown",
+      "value": "Now let's use everything we've learned to design a more realistic system.\n\nImagine an online banking application.\n\nA customer transfers ₹10,000 from account A to account B.\n\nYou cannot treat this like an ordinary email notification.\n\nThe business requirements include:\n\n1. Account balances must not become incorrect.\n2. Transactions must not be applied twice.\n3. Events for a particular account should be processed in order where required.\n4. Failed processing must be recoverable.\n5. The system must scale with transaction volume."
+    },
+    {
+      "type": "diagram",
+      "title": "Proposed banking architecture",
+      "nodes": [
+        {
+          "title": "Banking API — Spring Boot",
+          "items": ["Authentication", "Validation", "Idempotency key"]
+        },
+        {
+          "title": "Transaction Service",
+          "items": ["Database transaction", "Transactional outbox"]
+        },
+        {
+          "title": "Kafka: money.transfer.requested",
+          "items": ["Key: accountId or transferId"]
+        },
+        {
+          "title": "Transfer Processing Service",
+          "items": ["Validate", "Debit", "Credit", "Persist transaction"]
+        },
+        {
+          "title": "Success event",
+          "items": ["transfer.completed"]
+        },
+        {
+          "title": "Failure event",
+          "items": ["transfer.failed"]
+        }
+      ],
+      "note": "Simplified conceptual architecture, not a complete banking transaction protocol."
+    },
+    {
+      "type": "table",
+      "headers": ["Requirement", "Kafka/system design solution"],
+      "rows": [
+        ["Scale processing", "Partitions and consumer groups"],
+        ["Preserve account event ordering", "Partition using account ID where required"],
+        ["Avoid losing published events", "Replication and producer acknowledgments"],
+        ["Avoid duplicate debits", "Database idempotency and unique transaction identifiers"],
+        ["Recover from failure", "Retries and dead-letter handling"],
+        ["Ensure database/event consistency", "Transactional outbox"],
+        ["Monitor processing delays", "Consumer lag monitoring"]
+      ]
+    },
+    {
+      "type": "markdown",
+      "value": "An important distinction: Kafka alone does not make a money transfer atomic across two bank accounts. The actual debit-credit workflow requires database transaction design, consistency rules, and often a state machine or saga-style workflow.\n\nThis is exactly why system design matters. Knowing Kafka annotations is not enough to design a reliable financial application."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "12. Kafka system design interview questions"
+    },
+    {
+      "type": "markdown",
+      "value": "Try answering these without looking at the explanations."
+    },
+    {
+      "type": "quiz",
+      "title": "System design assessment",
+      "totalQuestions": 5,
+      "questions": [
+        {
+          "question": "A topic has 4 partitions. You start 8 consumers with the same group ID. How many can actively consume its partitions at one time?",
+          "options": ["4", "8", "2"],
+          "correctAnswer": 0,
+          "explanation": "Each partition is assigned to at most one active consumer in a group at a time."
+        },
+        {
+          "question": "You need two independent services to receive every order event. What should you do?",
+          "options": ["Give both the same group ID", "Give each service a different group ID", "Create two producers"],
+          "correctAnswer": 1,
+          "explanation": "Independent groups maintain separate offsets and independently consume the stream."
+        },
+        {
+          "question": "Where does Kafka guarantee record ordering?",
+          "options": ["Across the entire cluster", "Within a partition", "Across every topic"],
+          "correctAnswer": 1,
+          "explanation": "A partition is an ordered log."
+        },
+        {
+          "question": "A consumer updates MySQL and crashes before committing its offset. What is a possible outcome?",
+          "options": ["The event may be processed again", "Kafka deletes the event immediately", "The database transaction automatically rolls back"],
+          "correctAnswer": 0,
+          "explanation": "The database may already have committed even though the Kafka offset hasn't."
+        },
+        {
+          "question": "What does replication factor 3 mean?",
+          "options": ["Three consumer groups", "Three copies of each partition", "Three producers"],
+          "correctAnswer": 1,
+          "explanation": "Each partition has a leader and two replicas, assuming all three are assigned successfully."
+        }
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "13. What you should remember from Part 3"
+    },
+    {
+      "type": "table",
+      "headers": ["Concept", "What you should understand"],
+      "rows": [
+        ["Broker", "Individual Kafka server"],
+        ["Cluster", "Multiple brokers working together"],
+        ["Partition", "Unit of parallelism and ordered log"],
+        ["Message key", "Helps determine partition placement"],
+        ["Consumer group", "Allows parallel consumption"],
+        ["Offset", "Consumer's position in a partition"],
+        ["Commit", "Saves the consumer's progress"],
+        ["ISR", "In-sync replicas"],
+        ["Replication", "Maintains copies of partition data"],
+        ["Rebalancing", "Redistributes partitions among consumers"],
+        ["Idempotency", "Makes repeated processing safe"],
+        ["Delivery semantics", "Defines message-processing guarantees"]
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "value": "Your learning progress"
+    },
+    {
+      "type": "progress",
+      "title": "Kafka with Spring Boot",
+      "completed": 3,
+      "total": 8,
+      "lessons": [
+        {
+          "number": "01",
+          "title": "Spring Boot producer and consumer",
+          "status": "completed"
+        },
+        {
+          "number": "02",
+          "title": "E-commerce microservices project",
+          "status": "completed"
+        },
+        {
+          "number": "03",
+          "title": "Kafka distributed system design",
+          "status": "completed"
+        },
+        {
+          "number": "04",
+          "title": "Retries, DLT and idempotent consumers",
+          "status": "next"
+        },
+        {
+          "number": "05",
+          "title": "Transactional Outbox and Inbox",
+          "status": "upcoming"
+        },
+        {
+          "number": "06",
+          "title": "Kafka transactions and exactly-once",
+          "status": "upcoming"
+        },
+        {
+          "number": "07",
+          "title": "Schema Registry and Avro",
+          "status": "upcoming"
+        },
+        {
+          "number": "08",
+          "title": "Monitoring, performance and production deployment",
+          "status": "upcoming"
+        }
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 1,
+      "value": "Part 4 — What we're going to build next"
+    },
+    {
+      "type": "markdown",
+      "value": "We'll return to our e-commerce application and deliberately introduce failures.\n\nWe'll implement:\n\n1. Retry mechanisms using Spring Kafka's `DefaultErrorHandler`.\n2. Dead Letter Topics (DLT) using `DeadLetterPublishingRecoverer`.\n3. Idempotent consumers using an event-processing database table.\n4. Duplicate event detection using `eventId`.\n5. Database locking to prevent inventory overselling.\n6. Exponential backoff and retry limits.\n7. How to decide between retrying an event and sending it to a DLT.\n\nWe'll write the actual Java configuration and test failure scenarios.\n\n**One thing I want you to do before Part 4:** make sure you understand why a Kafka consumer can receive the same event more than once even when Kafka is working correctly. If you understand that, the next lesson will make much more sense."
+    }
+  ]
+}

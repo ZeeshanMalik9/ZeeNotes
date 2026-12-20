@@ -1,0 +1,774 @@
+{
+  "id": "kafka-part-5",
+  "title": "Kafka with Spring Boot — Part 5",
+  "part": 5,
+  "category": "Kafka with Spring Boot",
+  "subtitle": "Transactional Outbox Pattern, Inbox Pattern and Debezium",
+  "description": "Learn how to solve the dual-write problem using the Transactional Outbox Pattern, implement reliable event publishing with Spring Boot, handle duplicate events using the Inbox Pattern, and understand CDC with Debezium.",
+  "sections": [
+    {
+      "id": "introduction",
+      "title": "Introduction",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "So far, our Order Service has been doing two things: saving an order in MySQL and publishing an event to Kafka."
+        },
+        {
+          "type": "paragraph",
+          "content": "There is a serious reliability problem with this approach. Today, we'll solve it using a pattern commonly used in production microservices."
+        }
+      ]
+    },
+    {
+      "id": "dual-write-problem",
+      "title": "1. Understand the Dual Write Problem",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Imagine our Order Service executes the following method."
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "content": "@Transactional\npublic void createOrder(Order order) {\n\n    orderRepository.save(order);\n\n    kafkaTemplate.send(\n        \"orders.created\",\n        order.getId().toString(),\n        createEvent(order)\n    );\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "You might think @Transactional makes both operations atomic. It doesn't."
+        },
+        {
+          "type": "paragraph",
+          "content": "Why? Because the MySQL transaction and Kafka publishing are two independent operations. Spring's database transaction does not automatically control the Kafka broker."
+        },
+        {
+          "type": "heading",
+          "content": "Scenario A: Database succeeds, Kafka fails"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Order saved in MySQL — Success.",
+            "Kafka publishing fails — Failure.",
+            "Result: Order exists, but Inventory Service never receives the event."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Scenario B: Kafka succeeds, database fails"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Event published to Kafka — Success.",
+            "Database transaction rolls back — Failure.",
+            "Result: Inventory Service receives an event for an order that doesn't exist."
+          ]
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Both scenarios can cause serious business problems."
+        },
+        {
+          "type": "heading",
+          "content": "The actual requirement"
+        },
+        {
+          "type": "paragraph",
+          "content": "Either save both the order and a record of the event, or save neither. That's what the Transactional Outbox Pattern achieves."
+        }
+      ]
+    },
+    {
+      "id": "outbox-pattern",
+      "title": "2. What is the Transactional Outbox Pattern?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Instead of publishing directly to Kafka, we first save the event in a separate database table called outbox_events."
+        },
+        {
+          "type": "paragraph",
+          "content": "The Order Service performs two database operations in one MySQL transaction: save the order and save the event in the outbox table."
+        },
+        {
+          "type": "diagram",
+          "content": "Order Service\n      |\n      v\nCreate order request\n      |\n      v\nSingle MySQL transaction\n      |\n      +---------------------+\n      |                     |\n      v                     v\n    orders             outbox_events\n  Save order             Save event\n      |                     |\n      +----------+----------+\n                 |\n                 v\n       Commit together or rollback\n                 |\n                 v\n         Separate publisher\n                 |\n                 v\n               Kafka\n                 |\n           orders.created\n                 |\n                 v\n     Inventory and Notification Services"
+        },
+        {
+          "type": "paragraph",
+          "content": "A separate publisher later reads the outbox table and publishes pending events to Kafka."
+        },
+        {
+          "type": "callout",
+          "variant": "success",
+          "content": "The Order Service doesn't need Kafka to be available to successfully save the order and its event record. If Kafka is temporarily down, the outbox event remains in MySQL and can be published later."
+        }
+      ]
+    },
+    {
+      "id": "outbox-implementation",
+      "title": "3. Implement the Outbox Pattern in Spring Boot",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "We'll modify our existing order-service."
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Create the outbox table"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "filename": "outbox_events.sql",
+          "content": "CREATE TABLE outbox_events (\n    id BIGINT AUTO_INCREMENT PRIMARY KEY,\n\n    event_id VARCHAR(100) NOT NULL UNIQUE,\n\n    aggregate_type VARCHAR(100) NOT NULL,\n\n    aggregate_id VARCHAR(100) NOT NULL,\n\n    event_type VARCHAR(100) NOT NULL,\n\n    payload JSON NOT NULL,\n\n    status VARCHAR(20) NOT NULL DEFAULT 'PENDING',\n\n    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n\n    published_at TIMESTAMP NULL\n);"
+        },
+        {
+          "type": "heading",
+          "content": "Understanding the columns"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Column",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "id",
+              "Database record ID."
+            ],
+            [
+              "event_id",
+              "Unique identifier for the event."
+            ],
+            [
+              "aggregate_type",
+              "Entity type, such as Order."
+            ],
+            [
+              "aggregate_id",
+              "Order ID."
+            ],
+            [
+              "event_type",
+              "Event name."
+            ],
+            [
+              "payload",
+              "Actual event JSON."
+            ],
+            [
+              "status",
+              "PENDING or PUBLISHED."
+            ],
+            [
+              "created_at",
+              "When event was created."
+            ],
+            [
+              "published_at",
+              "When publishing succeeded."
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Why do we need event_id when we already have id?"
+        },
+        {
+          "type": "list",
+          "items": [
+            "id identifies a database row.",
+            "event_id identifies the business event across services."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Create the Outbox entity"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OutboxEvent.java",
+          "content": "@Entity\n@Table(name = \"outbox_events\")\npublic class OutboxEvent {\n\n    @Id\n    @GeneratedValue(strategy = GenerationType.IDENTITY)\n    private Long id;\n\n    @Column(nullable = false, unique = true)\n    private String eventId;\n\n    private String aggregateType;\n\n    private String aggregateId;\n\n    private String eventType;\n\n    @Column(columnDefinition = \"json\")\n    private String payload;\n\n    private String status;\n\n    private LocalDateTime createdAt;\n\n    private LocalDateTime publishedAt;\n\n    // Getters and setters\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "For simplicity, we're storing the event payload as JSON text."
+        },
+        {
+          "type": "heading",
+          "content": "Step 3: Create the repository"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OutboxRepository.java",
+          "content": "public interface OutboxRepository\n        extends JpaRepository<OutboxEvent, Long> {\n\n    List<OutboxEvent> findTop100ByStatusOrderByIdAsc(\n        String status\n    );\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This fetches up to 100 pending events in ascending ID order."
+        },
+        {
+          "type": "heading",
+          "content": "Step 4: Modify the Order Service"
+        },
+        {
+          "type": "paragraph",
+          "content": "Previously, we saved the order and published directly to Kafka. Now we save the order and its event in the same database transaction."
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OrderService.java",
+          "content": "@Service\npublic class OrderService {\n\n    private final OrderRepository orderRepository;\n\n    private final OutboxRepository outboxRepository;\n\n    private final ObjectMapper objectMapper;\n\n    public OrderService(\n            OrderRepository orderRepository,\n            OutboxRepository outboxRepository,\n            ObjectMapper objectMapper) {\n\n        this.orderRepository = orderRepository;\n        this.outboxRepository = outboxRepository;\n        this.objectMapper = objectMapper;\n    }\n\n    @Transactional\n    public Order createOrder(Order order) throws Exception {\n\n        Order savedOrder = orderRepository.save(order);\n\n        OrderCreatedEvent event = new OrderCreatedEvent(\n            UUID.randomUUID(),\n            savedOrder.getId(),\n            savedOrder.getCustomerId(),\n            savedOrder.getProductId(),\n            savedOrder.getQuantity(),\n            savedOrder.getAmount(),\n            \"CREATED\"\n        );\n\n        String payload = objectMapper.writeValueAsString(event);\n\n        OutboxEvent outbox = new OutboxEvent();\n\n        outbox.setEventId(event.eventId().toString());\n        outbox.setAggregateType(\"Order\");\n        outbox.setAggregateId(savedOrder.getId().toString());\n        outbox.setEventType(\"OrderCreatedEvent\");\n        outbox.setPayload(payload);\n        outbox.setStatus(\"PENDING\");\n        outbox.setCreatedAt(LocalDateTime.now());\n\n        outboxRepository.save(outbox);\n\n        return savedOrder;\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Why does this work?"
+        },
+        {
+          "type": "paragraph",
+          "content": "Both repositories use the same MySQL database and transaction manager."
+        },
+        {
+          "type": "list",
+          "items": [
+            "If saving the outbox event fails, the order transaction rolls back too.",
+            "If saving the order fails, the outbox event isn't committed either."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "The dual-write problem is addressed at the database boundary."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "For a production application, use a dedicated event serializer and handle serialization exceptions deliberately. Avoid silently converting an event serialization failure into a successful order creation."
+        }
+      ]
+    },
+    {
+      "id": "outbox-publisher",
+      "title": "4. Publish outbox events to Kafka",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Now we need another component to read pending events and publish them. For our first implementation, we'll use Spring's scheduled task."
+        },
+        {
+          "type": "heading",
+          "content": "Step 1: Enable scheduling"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OrderApplication.java",
+          "content": "@SpringBootApplication\n@EnableScheduling\npublic class OrderApplication {\n\n    public static void main(String[] args) {\n        SpringApplication.run(\n            OrderApplication.class,\n            args\n        );\n    }\n}"
+        },
+        {
+          "type": "heading",
+          "content": "Step 2: Create the Outbox Publisher"
+        },
+        {
+          "type": "code",
+          "language": "java",
+          "filename": "OutboxPublisher.java",
+          "content": "@Component\npublic class OutboxPublisher {\n\n    private final OutboxRepository outboxRepository;\n\n    private final KafkaTemplate<String, String> kafkaTemplate;\n\n    public OutboxPublisher(\n            OutboxRepository outboxRepository,\n            KafkaTemplate<String, String> kafkaTemplate) {\n\n        this.outboxRepository = outboxRepository;\n        this.kafkaTemplate = kafkaTemplate;\n    }\n\n    @Scheduled(fixedDelay = 5000)\n    public void publishPendingEvents() {\n\n        List<OutboxEvent> events =\n            outboxRepository.findTop100ByStatusOrderByIdAsc(\n                \"PENDING\"\n            );\n\n        for (OutboxEvent event : events) {\n\n            try {\n\n                kafkaTemplate.send(\n                    \"orders.created\",\n                    event.getAggregateId(),\n                    event.getPayload()\n                ).get();\n\n                event.setStatus(\"PUBLISHED\");\n                event.setPublishedAt(LocalDateTime.now());\n\n                outboxRepository.save(event);\n\n            } catch (Exception exception) {\n\n                System.err.println(\n                    \"Failed to publish event: \"\n                    + event.getEventId()\n                );\n\n            }\n        }\n    }\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "This publisher checks for pending events every five seconds."
+        },
+        {
+          "type": "heading",
+          "content": "Understanding the publishing sequence"
+        },
+        {
+          "type": "list",
+          "items": [
+            "Fetch pending outbox events.",
+            "Publish the event to Kafka.",
+            "Wait for Kafka's send result.",
+            "If publishing succeeds, mark the event as PUBLISHED.",
+            "If publishing fails, leave it as PENDING.",
+            "The next scheduled execution can retry it."
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Why use .get()?"
+        },
+        {
+          "type": "paragraph",
+          "content": "KafkaTemplate.send() returns a future. Without waiting for its result, we might mark an event as published before Kafka confirms that publishing succeeded."
+        },
+        {
+          "type": "callout",
+          "variant": "warning",
+          "content": "Don't use this simple implementation unchanged in a production deployment."
+        },
+        {
+          "type": "list",
+          "items": [
+            "Two Order Service instances can fetch the same pending records.",
+            "Multiple publisher threads can race.",
+            "A crash after Kafka accepts the event but before MySQL marks it published causes duplicate publishing.",
+            ".get() blocks the scheduler thread.",
+            "A slow Kafka broker can delay the entire batch."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "For production, use proper batch claiming or row locking, controlled concurrency, timeouts, observability, and bounded publishing."
+        }
+      ]
+    },
+    {
+      "id": "outbox-duplicates",
+      "title": "5. A very important question: Can the Outbox still produce duplicates?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Yes."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "1. Publisher reads event E123.\n2. Publisher sends E123 to Kafka.\n3. Kafka accepts E123.\n4. Application crashes.\n5. MySQL status remains PENDING.\n6. Publisher restarts.\n7. Publisher sends E123 again."
+        },
+        {
+          "type": "paragraph",
+          "content": "Kafka now has two copies of the same event."
+        },
+        {
+          "type": "paragraph",
+          "content": "This is expected with a conventional outbox publisher."
+        },
+        {
+          "type": "paragraph",
+          "content": "The Outbox Pattern guarantees that a committed business transaction has a corresponding event record to publish. It does not guarantee that Kafka receives exactly one copy."
+        },
+        {
+          "type": "paragraph",
+          "content": "Therefore, our Part 4 idempotent consumer is still necessary."
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "Reliable event delivery and exactly-once business effects are different problems."
+        }
+      ]
+    },
+    {
+      "id": "inbox-pattern",
+      "title": "6. What is the Inbox Pattern?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "The Outbox Pattern handles reliable event creation and publishing on the producer side. The Inbox Pattern helps a consumer handle duplicate event deliveries safely."
+        },
+        {
+          "type": "paragraph",
+          "content": "Imagine Inventory Service receives this event."
+        },
+        {
+          "type": "code",
+          "language": "json",
+          "content": "{\n  \"eventId\": \"E123\",\n  \"orderId\": 501,\n  \"productId\": \"P101\",\n  \"quantity\": 2\n}"
+        },
+        {
+          "type": "paragraph",
+          "content": "It stores the event ID in its own database. The consumer checks whether it has already processed that event."
+        },
+        {
+          "type": "diagram",
+          "content": "Kafka event E123\n      |\n      v\nCheck Inbox table\n      |\n      v\nDoes E123 already exist?\n      |\n      +------------------+\n      |                  |\n     No                 Yes\n      |                  |\n      v                  v\nProcess event       Ignore duplicate\nUpdate inventory    Don't deduct stock again\nSave event ID"
+        },
+        {
+          "type": "heading",
+          "content": "Create a simple inbox table"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "filename": "inbox_events.sql",
+          "content": "CREATE TABLE inbox_events (\n    event_id VARCHAR(100) PRIMARY KEY,\n    received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n);"
+        },
+        {
+          "type": "paragraph",
+          "content": "In practice, the inbox insertion and business database update must share the same transaction."
+        },
+        {
+          "type": "paragraph",
+          "content": "If the event has already been processed, the consumer can acknowledge it without repeating the business operation."
+        },
+        {
+          "type": "paragraph",
+          "content": "You have already built much of this idea using the processed_events table in Part 4. The Inbox Pattern formalizes that design."
+        }
+      ]
+    },
+    {
+      "id": "debezium-cdc",
+      "title": "7. Production approach: CDC with Debezium",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Our scheduled publisher works for learning, but production systems often use another approach: Change Data Capture (CDC)."
+        },
+        {
+          "type": "paragraph",
+          "content": "CDC means detecting changes made to a database and capturing those changes so another system can consume them."
+        },
+        {
+          "type": "diagram",
+          "content": "Order Service\n     |\n     v\nMySQL transaction\n     |\n     v\noutbox_events table\n     |\n     v\nMySQL Binary Log (binlog)\n     |\n     v\nDebezium\n     |\n     v\nKafka\n     |\n     v\nInventory Service"
+        },
+        {
+          "type": "heading",
+          "content": "What is Debezium?"
+        },
+        {
+          "type": "paragraph",
+          "content": "Debezium is an open-source CDC platform. It can monitor database transaction logs and publish database changes to Kafka."
+        },
+        {
+          "type": "paragraph",
+          "content": "For MySQL, it reads the binary log (binlog)."
+        },
+        {
+          "type": "heading",
+          "content": "Scheduled polling approach"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "content": "SELECT *\nFROM outbox_events\nWHERE status = 'PENDING';"
+        },
+        {
+          "type": "paragraph",
+          "content": "Instead of repeatedly querying the outbox table, Debezium detects committed database changes from the MySQL binlog."
+        },
+        {
+          "type": "heading",
+          "content": "How does this work?"
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "event_id: E123\naggregate_id: 501\nevent_type: OrderCreatedEvent\nstatus: PENDING"
+        },
+        {
+          "type": "list",
+          "items": [
+            "MySQL commits the transaction.",
+            "The transaction is recorded in the MySQL binlog.",
+            "Debezium detects the committed change.",
+            "Debezium publishes the change to Kafka.",
+            "Inventory Service consumes the event."
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": "The Order Service doesn't need to manage a scheduled Kafka publisher."
+        },
+        {
+          "type": "heading",
+          "content": "Scheduled polling vs Debezium"
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Feature",
+            "Scheduled publisher",
+            "Debezium CDC"
+          ],
+          "rows": [
+            [
+              "How it works",
+              "Queries outbox table",
+              "Reads database transaction log"
+            ],
+            [
+              "Implementation",
+              "Simpler",
+              "More infrastructure"
+            ],
+            [
+              "Latency",
+              "Depends on polling interval",
+              "Usually lower"
+            ],
+            [
+              "Database queries",
+              "Repeated polling",
+              "Reads binlog"
+            ],
+            [
+              "Scaling",
+              "Requires coordination",
+              "Supports distributed CDC infrastructure"
+            ],
+            [
+              "Best suited for",
+              "Small systems and learning",
+              "Larger event-driven systems"
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "Typical production architecture"
+        },
+        {
+          "type": "diagram",
+          "content": "MySQL\nBusiness tables + outbox table\n        |\n        v\nDebezium\nCaptures committed database changes\n        |\n        v\nKafka\nDistributes events to consumer groups\n        |\n        v\nMicroservices\nInventory, notification, payment, analytics"
+        },
+        {
+          "type": "callout",
+          "variant": "info",
+          "content": "Debezium captures database changes, not your business intent automatically. In an outbox design, you deliberately store the business event in the outbox table. Debezium then captures that row and an appropriate routing configuration publishes the event payload to the intended Kafka topic."
+        },
+        {
+          "type": "paragraph",
+          "content": "You should also configure MySQL binlog retention, Debezium offsets, connector recovery, and outbox cleanup."
+        }
+      ]
+    },
+    {
+      "id": "multiple-publishers",
+      "title": "8. A production detail: Multiple publisher instances",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Suppose your Order Service has three running instances."
+        },
+        {
+          "type": "code",
+          "language": "plaintext",
+          "content": "Order Service 1\nOrder Service 2\nOrder Service 3"
+        },
+        {
+          "type": "paragraph",
+          "content": "All three execute the same scheduled publisher. What happens if all three fetch the same pending event? They might publish it three times."
+        },
+        {
+          "type": "paragraph",
+          "content": "A production polling publisher needs a mechanism to claim records safely."
+        },
+        {
+          "type": "heading",
+          "content": "MySQL row locking with SKIP LOCKED"
+        },
+        {
+          "type": "code",
+          "language": "sql",
+          "content": "SELECT *\nFROM outbox_events\nWHERE status = 'PENDING'\nORDER BY id\nLIMIT 100\nFOR UPDATE SKIP LOCKED;"
+        },
+        {
+          "type": "paragraph",
+          "content": "The idea is that a worker locks the records it is processing, while other workers skip those locked records."
+        },
+        {
+          "type": "paragraph",
+          "content": "A robust implementation usually has a short database transaction to claim records, a lease or claim timeout to recover abandoned work, and a separate publishing step. Don't hold database locks open while waiting for Kafka."
+        },
+        {
+          "type": "paragraph",
+          "content": "Debezium avoids this particular polling-and-claiming problem, although it has its own operational requirements."
+        }
+      ]
+    },
+    {
+      "id": "architecture-comparison",
+      "title": "9. What have we achieved?",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Let's compare our original design with the improved architecture."
+        },
+        {
+          "type": "table",
+          "headers": [
+            "Concern",
+            "Original design",
+            "Improved design"
+          ],
+          "rows": [
+            [
+              "Save order",
+              "MySQL",
+              "MySQL"
+            ],
+            [
+              "Save event",
+              "Direct Kafka publish",
+              "Outbox table"
+            ],
+            [
+              "Database/Kafka dual write",
+              "Yes",
+              "Addressed"
+            ],
+            [
+              "Failed publishing",
+              "Risk of missing event",
+              "Pending event can be retried"
+            ],
+            [
+              "Duplicate delivery",
+              "Possible",
+              "Still possible"
+            ],
+            [
+              "Duplicate business processing",
+              "Risky",
+              "Inbox/idempotency"
+            ],
+            [
+              "CDC support",
+              "No",
+              "Optional Debezium"
+            ]
+          ]
+        },
+        {
+          "type": "heading",
+          "content": "The key distinction"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "title": "Outbox",
+              "description": "Makes event creation reliable relative to the business database transaction."
+            },
+            {
+              "title": "Inbox",
+              "description": "Prevents duplicate event delivery from repeating a business operation."
+            },
+            {
+              "title": "Debezium",
+              "description": "Captures committed database changes and streams them to Kafka."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "assignment",
+      "title": "10. Your Part 5 assignment",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": "Build this in your existing e-commerce project."
+        },
+        {
+          "type": "checklist",
+          "title": "Practical assignment",
+          "items": [
+            {
+              "id": "outbox-table",
+              "text": "Create the outbox_events table in order_db."
+            },
+            {
+              "id": "outbox-entity",
+              "text": "Create the OutboxEvent entity and repository."
+            },
+            {
+              "id": "transactional-order",
+              "text": "Modify createOrder() to save the order and outbox record in one @Transactional method."
+            },
+            {
+              "id": "remove-direct-publish",
+              "text": "Remove direct Kafka publishing from createOrder()."
+            },
+            {
+              "id": "scheduled-publisher",
+              "text": "Create the scheduled outbox publisher."
+            },
+            {
+              "id": "kafka-down",
+              "text": "Stop Kafka, create an order, and verify the outbox event remains PENDING."
+            },
+            {
+              "id": "kafka-restart",
+              "text": "Restart Kafka and verify the pending event gets published."
+            },
+            {
+              "id": "duplicate-delivery",
+              "text": "Simulate a crash after Kafka accepts an event but before the outbox status update; verify duplicate delivery is handled by the consumer."
+            },
+            {
+              "id": "debezium",
+              "text": "Explain how Debezium would replace the scheduled publisher."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learningRoadmap": [
+    {
+      "part": 1,
+      "title": "Producer and Consumer fundamentals",
+      "status": "covered"
+    },
+    {
+      "part": 2,
+      "title": "E-commerce microservices implementation",
+      "status": "covered"
+    },
+    {
+      "part": 3,
+      "title": "Kafka system design, partitions and offsets",
+      "status": "covered"
+    },
+    {
+      "part": 4,
+      "title": "Retry, DLT, idempotency and concurrency",
+      "status": "covered"
+    },
+    {
+      "part": 5,
+      "title": "Transactional Outbox, Inbox and CDC",
+      "status": "covered"
+    },
+    {
+      "part": 6,
+      "title": "Kafka transactions and exactly-once semantics",
+      "status": "next"
+    },
+    {
+      "part": 7,
+      "title": "Schema Registry, Avro and event evolution",
+      "status": "upcoming"
+    },
+    {
+      "part": 8,
+      "title": "Kafka performance, monitoring and production deployment",
+      "status": "upcoming"
+    }
+  ],
+  "nextLesson": {
+    "part": 6,
+    "title": "Kafka Transactions and Exactly-Once Semantics",
+    "description": "Investigate whether Kafka can guarantee that a message is processed exactly once.",
+    "topics": [
+      "At-most-once, at-least-once and exactly-once semantics in depth",
+      "Kafka producer transactions",
+      "transactional.id and transaction boundaries",
+      "read_committed vs read_uncommitted",
+      "Spring Boot transaction configuration",
+      "Why Kafka exactly-once does not automatically include MySQL",
+      "How to design reliable Kafka-to-Kafka processing pipelines"
+    ],
+    "keyIdea": "The distinction between Kafka-level exactly-once and exactly-once business effects is especially important in backend interviews and production system design."
+  }
+}
